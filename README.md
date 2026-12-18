@@ -8,7 +8,10 @@
 
 [从源码构建](#从源码构建) · [使用指南](docs/guide.md) · [更新记录](CHANGELOG.md)
 
-![晨昏线概览，应用使用固定时间，Windows 界面跟随日出日落](docs/overview.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/overview-0.8.2-dark.png">
+  <img src="docs/overview-0.8.2-light.png" alt="晨昏线 v0.8.2 概览，应用使用固定时间，Windows 界面跟随日出日落">
+</picture>
 
 ## 快速开始
 
