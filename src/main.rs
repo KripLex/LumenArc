@@ -78,7 +78,14 @@ fn single(s: &str) -> bool {
             0,
             wide(&format!("Local\\Solume.{s}.{}", instance())).as_ptr(),
         );
-        !h.is_null() && GetLastError() != ERROR_ALREADY_EXISTS
+        if h.is_null() {
+            return false;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return false;
+        }
+        true
     }
 }
 fn spawn(arg: &str) {
@@ -111,7 +118,9 @@ unsafe fn icon(h: HWND, op: u32) {
         n.hIcon = LoadIconW(null_mut(), IDI_APPLICATION)
     }
     let tip = wide(ui::title());
-    n.szTip[..tip.len()].copy_from_slice(&tip);
+    let len = tip.len().min(n.szTip.len().saturating_sub(1));
+    n.szTip[..len].copy_from_slice(&tip[..len]);
+    n.szTip[len] = 0;
     let ok = Shell_NotifyIconW(op, &n) != 0;
     if op == NIM_DELETE {
         return;

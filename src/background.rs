@@ -30,8 +30,51 @@ fn save(n: &str, b: &[u8]) -> Result<()> {
     fs::rename(tmp, p)?;
     Ok(())
 }
-fn config(c: &Config) -> Result<()> {
-    save("config.toml", toml::to_string_pretty(c)?.as_bytes())
+// Local metadata stays out of portable backups and incoming Save commands.
+// Files from before versioning agree at revision zero.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct StoredConfig {
+    #[serde(default)]
+    plan_revisions: [u32; 2],
+    #[serde(flatten)]
+    cfg: Config,
+}
+fn config(c: &Config, plan_revisions: [u32; 2]) -> Result<()> {
+    let stored = StoredConfig {
+        cfg: c.clone(),
+        plan_revisions,
+    };
+    save("config.toml", toml::to_string_pretty(&stored)?.as_bytes())
+}
+
+// A restore can itself be importing before-import.toml. Never replace that
+// file until the new configuration is durable. Keep the staged copy if the
+// final rename fails, including when the destination is locked by a reader.
+fn import_config(old: &Config, new: &Config, revisions: [u32; 2]) -> Result<Option<String>> {
+    let name = format!(
+        "before-import-{}-{}.toml",
+        std::process::id(),
+        Local::now().timestamp_micros()
+    );
+    let path = dir().join(&name);
+    let bytes = toml::to_string_pretty(old)?;
+    let mut staged = fs::File::create_new(&path)?;
+    let written = staged
+        .write_all(bytes.as_bytes())
+        .and_then(|_| staged.sync_all());
+    drop(staged);
+    if let Err(err) = written
+        .map_err(anyhow::Error::from)
+        .and_then(|_| config(new, revisions))
+    {
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    if fs::rename(path, dir().join("before-import.toml")).is_err() {
+        log("配置已导入，未能替换正式备份，已保留独立备份");
+        return Ok(Some(name));
+    }
+    Ok(None)
 }
 fn load<T: Default>(
     name: &str,
@@ -70,11 +113,16 @@ fn load<T: Default>(
     }
     T::default()
 }
-pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
+pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut bad = false;
     let mut read_only = false;
-    let mut cfg = load("config.toml", &mut bad, &mut read_only, |s| {
-        toml::from_str::<Config>(s).ok().filter(Config::valid)
+    let StoredConfig {
+        mut cfg,
+        mut plan_revisions,
+    } = load("config.toml", &mut bad, &mut read_only, |s| {
+        toml::from_str::<StoredConfig>(s)
+            .ok()
+            .filter(|c| c.cfg.valid())
     });
     let config_bad = bad;
     let mut state = load("state.json", &mut bad, &mut read_only, |s| {
@@ -91,6 +139,11 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                     .iter()
                     .flatten()
                     .all(|v| chrono::DateTime::from_timestamp(v.1, 0).is_some())
+                && s.hold_since
+                    .iter()
+                    .flatten()
+                    .all(|&v| chrono::DateTime::from_timestamp(v, 0).is_some())
+                && chrono::DateTime::from_timestamp(s.attempt, 0).is_some()
         })
     });
     if bad {
@@ -118,7 +171,8 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
     let mut config_pending = false;
     if read_only {
         msg = "文件无法读取或备份，已回退手动。请检查权限后重启".into()
-    } else if (bad || !dir().join("config.toml").exists()) && config(&cfg).is_err() {
+    } else if (bad || !dir().join("config.toml").exists()) && config(&cfg, plan_revisions).is_err()
+    {
         config_pending = true;
         msg = "配置保存失败".into()
     }
@@ -136,14 +190,22 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
     let mut generation = 0u64;
     let mut job: Option<Job> = None;
     let mut settle = None;
-    let mut prior_high = false;
     let mut errors: [Option<String>; 2] = [None, None];
     let mut actual = [true; 2];
     let mut prev = (!bad && dir().join("state.json").is_file()).then(|| state.clone());
+    // Reconcile older snapshots left with a stale manual-source label.
+    if cfg.manual.is_some() || state.status == "已使用手动位置" {
+        state.stop_location(cfg.manual.is_some());
+    }
+    if state.plan_revisions != plan_revisions {
+        log("计划版本已变化，已重置对应项的运行状态");
+        state.bind_plans(plan_revisions);
+    }
     let mut revision = 0isize;
     let mut zone = None;
     let mut wait = Duration::ZERO;
     let mut initial = true;
+    let mut receipt = None;
     log("后台启动");
     if cfg.sampling {
         samples.start("host", started, Event::HostStart)
@@ -154,11 +216,16 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
             Err(RecvTimeoutError::Timeout) => (Cmd::Tick, None),
             _ => break,
         };
+        if sandbox()
+            && matches!(cmd, Cmd::Save(_) | Cmd::Import(_) | Cmd::Quit)
+            && dir().join("mock-slow-command").exists()
+        {
+            std::thread::sleep(Duration::from_millis(2400));
+        }
         let now = Local::now();
         let t = now.timestamp();
         let mut manual = [None; 2];
         let mut refresh = false;
-        let mut force = [false; 2];
         if !matches!(cmd, Cmd::Get | Cmd::Show | Cmd::Tick | Cmd::Found(..)) {
             msg.clear()
         }
@@ -178,6 +245,14 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 Ok(active) => startup_ok = active,
                 Err(_) => msg = "无法读取登录启动项".into(),
             },
+            Cmd::RepairStartup if read_only => msg = "请先检查配置文件权限后重启".into(),
+            Cmd::RepairStartup => match startup(Some(cfg.auto), false) {
+                Ok(active) => {
+                    startup_ok = active;
+                    msg = "已修复登录启动项".into();
+                }
+                Err(_) => msg = "修复失败，请检查自启路径和权限".into(),
+            },
             Cmd::Show => show(),
             Cmd::Paint(idx, v) => {
                 for (i, a) in manual.iter_mut().enumerate() {
@@ -191,52 +266,45 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 errors[i] = None;
             }
             Cmd::Save(mut c) | Cmd::Import(mut c) => {
+                let mut alternate_backup = None;
                 let result = (|| -> Result<()> {
                     if importing {
                         c.auto = cfg.auto;
                         c.sampling = cfg.sampling;
                     }
                     ensure!(!read_only && c.valid());
-                    for (i, p) in c.plans.iter().enumerate() {
-                        if p.mode == 2 && (*p != cfg.plans[i] || c.manual != cfg.manual) {
-                            ensure!(!schedule(now, *p, c.pos(&state)).clash)
-                        }
-                    }
-                    let update_run =
-                        !importing && (c.auto != cfg.auto || c.auto != startup_ok && c == cfg);
-                    if importing && c != cfg {
-                        save(
-                            "before-import.toml",
-                            toml::to_string_pretty(&cfg)?.as_bytes(),
-                        )?;
-                    }
+                    ensure!(!c.solar_conflict(&cfg, &state, now, request_geo));
+                    let revisions = cfg.next_revisions(&c, plan_revisions);
                     if c != cfg || config_pending {
-                        config(&c)?;
+                        if importing && c != cfg {
+                            alternate_backup = import_config(&cfg, &c, revisions)?;
+                        } else {
+                            config(&c, revisions)?;
+                        }
                         config_pending = false;
                     }
-                    if update_run {
+                    // Import keeps cfg.auto and Locate clones it. Only an explicit
+                    // preference change or RepairStartup may update Run here.
+                    if c.auto != cfg.auto {
                         match startup(Some(c.auto), false) {
                             Ok(active) => startup_ok = active,
                             Err(err) => {
-                                config_pending = config(&cfg).is_err();
+                                config_pending = config(&cfg, plan_revisions).is_err();
                                 return Err(err);
                             }
                         }
                     }
                     for i in 0..2 {
-                        if c.plans[i] != cfg.plans[i]
-                            || c.manual != cfg.manual && c.plans[i].mode == 2
-                        {
-                            state.holds[i] = None;
+                        if revisions[i] != plan_revisions[i] {
                             retry[i] = None;
                             errors[i] = None;
-                            force[i] = true
                         }
                     }
-                    if c.manual.is_some() && c.manual != cfg.manual {
+                    plan_revisions = revisions;
+                    state.bind_plans(plan_revisions);
+                    if c.manual != cfg.manual {
                         generation += 1;
-                        state.geo = false;
-                        state.status = "已使用手动位置".into();
+                        state.stop_location(c.manual.is_some());
                     }
                     if request_geo {
                         state.geo = true;
@@ -258,18 +326,19 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 } else if importing {
                     log("已导入配置")
                 }
-                msg = if result.is_ok() {
-                    "已保存"
+                msg = if let Some(name) = alternate_backup {
+                    format!("{BACKUP_FALLBACK}{name}")
+                } else if result.is_ok() {
+                    "已保存".into()
                 } else {
-                    "保存失败，请检查时间、坐标或自启权限"
-                }
-                .into();
+                    "保存失败，请检查时间、坐标或自启权限".into()
+                };
             }
             Cmd::Restore(i) if i < 2 => {
-                state.holds[i] = None;
+                state.clear_hold(i);
                 retry[i] = None;
                 errors[i] = None;
-                force[i] = true
+                state.last[i] = None
             }
             Cmd::Pause => state.paused = true,
             Cmd::ClearSamples => {
@@ -287,8 +356,10 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 retry = [None; 2];
                 errors = [None, None];
                 state.paused = false;
-                state.holds = [None; 2];
-                force = [true; 2]
+                for i in 0..2 {
+                    state.clear_hold(i);
+                }
+                state.last = [None; 2]
             }
             Cmd::Clear => {
                 generation += 1;
@@ -316,8 +387,8 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                     if state.cache.map(|v| v.0) != Some(p) {
                         for (i, plan) in cfg.plans.iter().enumerate() {
                             if plan.mode == 2 {
-                                state.holds[i] = None;
-                                force[i] = true;
+                                state.refresh_solar_hold(i, now, *plan, p);
+                                state.last[i] = None;
                             }
                         }
                     }
@@ -396,10 +467,7 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
         zone = offset;
         initial = false;
         let hc = high();
-        if prior_high && !hc {
-            force = [true; 2];
-        }
-        prior_high = hc;
+        state.observe_contrast(hc);
         let mut next = fixed(&Local, now.date_naive().succ_opt().unwrap(), 0).unwrap_or(t + 86400);
         if !quit && let Some(due) = samples.record(cfg.sampling, t, "host", 0) {
             next = next.min(due)
@@ -415,7 +483,7 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 next = next.min(due)
             }
         }
-        if config_pending && !read_only && config(&cfg).is_ok() {
+        if config_pending && !read_only && config(&cfg, plan_revisions).is_ok() {
             config_pending = false;
             if msg == "配置保存失败" {
                 msg.clear()
@@ -435,9 +503,7 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
             let sc = schedule(now, cfg.plans[i], cfg.pos(&state));
             events[i] = sc.next;
             conflict[i] = sc.clash;
-            if cfg.plans[i].mode == 2 && cfg.pos(&state).is_none() {
-                state.holds[i] = None
-            }
+            state.reconcile_hold(i, t, &sc);
             if let Some((n, _)) = sc.next {
                 next = next.min(n)
             }
@@ -461,10 +527,11 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
             if manual[i].is_some() {
                 retry[i] = None
             }
-            if force[i] || hc && manual[i].is_none() {
+            if hc && manual[i].is_none() {
                 state.last[i] = Some(a)
             }
             let old_hold = state.holds[i];
+            let old_since = state.hold_since[i];
             let b = decide(&mut state, i, t, &sc, a, manual[i], hc || quit);
             let mut error = None;
             actual[i] = a;
@@ -487,6 +554,7 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                     // Failed manual paint must never install a new override.
                     if manual[i].is_some() {
                         state.holds[i] = old_hold;
+                        state.hold_since[i] = old_since;
                         retry[i] = manual[i];
                     }
                     let failure = format!("{label}写入失败");
@@ -532,9 +600,20 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 SetWindowLongPtrW(hwnd as _, GWLP_USERDATA, revision);
             }
         }
-        let exit_now = quit && reply.is_none();
         if let Some(r) = reply {
-            let _ = r.send(View {
+            let message = if state_failed && msg == "已保存" {
+                STATE_PENDING.to_owned()
+            } else {
+                msg.clone()
+            };
+            if let Some(id) = r.id {
+                receipt = Some(Receipt {
+                    id,
+                    message: message.clone(),
+                });
+            }
+            let _ = r.result.send(View {
+                receipt: receipt.clone(),
                 started,
                 next: events,
                 conflict,
@@ -548,13 +627,18 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
                 cfg: cfg.clone(),
                 state: state.clone(),
                 actual,
-                msg: msg.clone(),
+                msg: message,
                 high: hc,
                 errors: errors.clone(),
                 startup: startup_ok,
             });
+            // Finish Quit even if its caller has gone away. Give a live
+            // pipe worker a bounded chance to flush the final reply.
+            if let Some(written) = r.written {
+                let _ = written.recv_timeout(Duration::from_millis(500));
+            }
         }
-        if exit_now {
+        if quit {
             if cfg.sampling {
                 samples.event("host", 0, Event::HostExit, None)
             }
@@ -570,6 +654,10 @@ pub fn run(rx: Receiver<(Cmd, Option<Sender<View>>)>, tx: Tx, hwnd: usize) {
             break;
         }
         // Measure from the end of work and preserve subsecond precision.
-        wait = Duration::from_millis((next * 1000 - Local::now().timestamp_millis()).max(1) as u64);
+        wait = Duration::from_millis(
+            next.saturating_mul(1000)
+                .saturating_sub(Local::now().timestamp_millis())
+                .max(1) as u64,
+        );
     }
 }

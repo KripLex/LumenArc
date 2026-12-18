@@ -52,7 +52,7 @@ try {
   if(Select-String -Path "$d/*.jsonl","$d/lumenarc.log" -Pattern '32\.6712|121\.4356' -Quiet){throw 'Coordinate disclosure'}
   if(!(Select-String -Path "$d/lumenarc.log" -Pattern '后台正常退出' -Quiet)){throw 'No exit log'}
   "PASS exit during fix, lifecycle records, no coordinates"
-  $fixture=[ordered]@{version='0.8.0';connected=$false;skipped_rows=0;'host.jsonl'=$data}
+  $fixture=[ordered]@{version=($data[0].version -join '.');connected=$false;skipped_rows=0;'host.jsonl'=$data}
   $fixture|ConvertTo-Json -Depth 12|Set-Content "$d/report.json"
   $summary= & "$PSScriptRoot/report.ps1" -Path "$d/report.json" -Details
   $hostSummary=$summary|Where-Object Process -eq 'host'

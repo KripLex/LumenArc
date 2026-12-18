@@ -1,4 +1,4 @@
-param([string]$Binary,[switch]$Support,[switch]$Reconnect)
+﻿param([string]$Binary,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery)
 $binaryPath=if ($Binary) { (Resolve-Path -LiteralPath $Binary -ErrorAction Stop).Path }
 . "$PSScriptRoot/test-host.ps1" -Suite ui
 if ($binaryPath) { $exe=$binaryPath }
@@ -74,6 +74,8 @@ function Save-WindowImage($Name){
  } finally {$bitmap.Dispose()}
 }
 function Test-TrayHost {
+ # Wait for IPC readiness before reading the tag on slow first launches.
+ if(!(Invoke-LumenArcProbe Get).tray){throw 'Tray icon unavailable'}
  $tag=([IO.File]::ReadAllText("$d/pipe-name")).Split('.')[-1]
  $hostWindow=[LumenArcWindow]::FindWindow("LumenArc.Host.$tag","LumenArc.Host.$tag")
  $owner=0
@@ -81,7 +83,6 @@ function Test-TrayHost {
  if(!$tag.StartsWith('test-') -or !$hostWindow -or $owner -ne $hostProcess.Id){throw 'Wrong tray owner'}
  if([LumenArcWindow]::IsWindowVisible($hostWindow) -or !([LumenArcWindow]::GetWindowLongW($hostWindow,-20) -band 0x80)){throw 'Background host can appear on taskbar'}
  if([LumenArcWindow]::FindWindow("LumenArc.Taskbar.$tag",[NullString]::Value) -ne [IntPtr]::Zero){throw 'Obsolete proxy exists'}
- if(!(Invoke-LumenArcProbe Get).tray){throw 'Tray icon unavailable'}
 }
 function Test-WindowIcon($Handle) {
  [IntPtr]$icon=0
@@ -150,11 +151,151 @@ $originalContext=[LumenArcWindow]::SetThreadDpiAwarenessContext(-4)
 try {
  "Artifacts $d"
  Test-TrayHost
+ if ($Recovery) {
+   Start-TestWindow -Tray
+   Start-Sleep -Milliseconds 450
+   Save-WindowImage firstFrame
+   # Leave a separate unsaved Windows plan. Only the application mode
+   # should be updated when the delayed receipt reaches the overview.
+   Send-WindowClick 70 151
+   Send-WindowClick 745 240
+   Save-WindowImage independentDraft
+   Send-WindowClick 70 108
+   $v = Invoke-LumenArcProbe Get
+   if (($v.cfg.plans.mode -join '') -ne '00') { throw 'Draft unexpectedly persisted' }
+   [IO.File]::WriteAllText("$d/mock-slow-command",'1')
+   try {
+     # A no-op save before the UI save takes the total past 2 x 2 seconds.
+     $proc = [Diagnostics.ProcessStartInfo]::new($exe)
+     $proc.UseShellExecute = $false
+     $proc.CreateNoWindow = $true
+     $proc.ArgumentList.Add('--probe')
+     $proc.ArgumentList.Add((ConvertTo-Json -InputObject @{Save=$v.cfg} -Compress -Depth 10))
+     $pending = [Diagnostics.Process]::Start($proc)
+     Start-Sleep -Milliseconds 120
+     Send-WindowClick 745 324
+     if (!$pending.WaitForExit(5500) -or $pending.ExitCode -notin 0,2) { throw 'Queue setup failed' }
+     # Allow two five-second polls, since the first may see a busy window.
+     Start-Sleep -Milliseconds 7000
+   } finally { [IO.File]::Move("$d/mock-slow-command","$d/normal") }
+   $v = Invoke-LumenArcProbe Get
+   if (($v.cfg.plans.mode -join '') -ne '10' -or $v.receipt.message -ne '已保存' -or
+       ($v.receipt.id[0] -shr 32) -ne $ui.Id -or
+       @(Select-String -LiteralPath "$d/lumenarc.log" -Pattern 'timed out waiting on channel').Count -lt 4) {
+       throw 'Expected both the save and its first receipt query to time out'
+   }
+   Save-WindowImage confirmed
+   Send-WindowClick 70 151
+   Save-WindowImage draft
+   Send-WindowClick 835 609
+   $v = Invoke-LumenArcProbe Get
+   if (($v.cfg.plans.mode -join '') -ne '11') { throw 'Lost confirmed mode or unrelated draft' }
+   'PASS first frame, delayed mode confirmation and independent Windows draft'
+   # No Save or Clear while permission is pending. An editor change alone
+   # must invalidate the authorization, including the paired-paste path
+   # checked with ClipboardItem in the Rust tests.
+   [IO.File]::WriteAllText("$d/mock-permission",'1')
+   [IO.File]::WriteAllText("$d/mock-position",'[44.5,123.1]')
+   Send-WindowClick 70 193
+   Send-WindowClick 320 256
+   Send-WindowClick 292 435
+   foreach ($key in 51,49,9,49,50,49) { Send-WindowKey $key }
+   Start-Sleep -Milliseconds 3300
+   $v = Invoke-LumenArcProbe Get
+   if ($v.state.geo -or $v.state.cache -or $v.cfg.manual) { throw 'Stale location permission applied' }
+   Send-WindowKey 13
+   $v = Invoke-LumenArcProbe Get
+   if (!$v.cfg.manual -or $v.cfg.manual[0] -ne 31 -or $v.cfg.manual[1] -ne 121) {
+       throw 'Pending permission lost the unsubmitted coordinate draft'
+   }
+   Close-TestWindow
+   'PASS coordinate edits alone cancel stale authorization without losing the draft'
+   return
+ }
+ if ($P3) {
+   # Keep report reads possible while the management window cannot append.
+   $file = "$d/LumenArc-diagnostics.json"
+   [IO.File]::WriteAllText("$d/ui.jsonl", '')
+   $lock = [IO.File]::Open("$d/ui.jsonl", 'Open', 'Read', 'Read')
+   try {
+     Start-TestWindow -Tray
+     Start-Sleep -Milliseconds 850
+     Send-WindowClick 74 235
+     Save-WindowImage uiSampleError
+     Send-WindowClick 822 109
+     $report = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+     if ($report.host_sample_error -ne $false -or !$report.ui_sample_error -or !$report.sample_error) {
+       throw 'UI-only sampling failure missing from exported report'
+     }
+     $summary = & "$PSScriptRoot/report.ps1" -Path $file
+     if (!($summary -like '*host=False*ui=True*')) { throw 'Missing offline sampling warning' }
+   } finally { $lock.Dispose() }
+   Close-TestWindow
+   [IO.File]::Move($file, "$d/failed-report.json")
+   Start-TestWindow -Tray
+   Start-Sleep -Milliseconds 850
+   Send-WindowClick 74 235
+   Send-WindowClick 822 109
+   $report = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+   if ($report.sample_error -ne $false -or $report.host_sample_error -ne $false -or
+       $report.ui_sample_error -ne $false -or !$report.'ui.jsonl'.Count) {
+     throw 'Sampling did not recover'
+   }
+   Close-TestWindow
+   'PASS B4 UI-only sampling failure, offline summary and recovery'
+   return
+ }
+ if ($P2) {
+   [IO.File]::WriteAllText("$d/mock-first-disconnect",'1')
+   [IO.File]::WriteAllText("$d/mock-permission",'1')
+   [IO.File]::WriteAllText("$d/mock-position",'[44.5,123.1]')
+   foreach ($mode in 'button','poll') {
+     Start-TestWindow -Tray
+     Start-Sleep -Milliseconds 500
+     Send-WindowClick 70 193
+     Send-WindowClick 292 511
+     $latitude = if ($mode -eq 'button') {31} else {32}
+     foreach ($digit in "$latitude".ToCharArray()) { Send-WindowKey ([int]$digit) }
+     Send-WindowKey 9
+     foreach ($digit in '121'.ToCharArray()) { Send-WindowKey ([int]$digit) }
+     Save-WindowImage "offline-$mode"
+     if ($mode -eq 'button') {
+       Send-WindowClick 825 104
+       Start-Sleep -Milliseconds 500
+     } else { Start-Sleep -Milliseconds 5400 }
+     Save-WindowImage "online-$mode"
+     $yGeo = if ($mode -eq 'button') { 256 } else { 275 }
+     $yApply = if ($mode -eq 'button') { 506 } else { 525 }
+     Send-WindowClick 320 $yGeo
+     Send-WindowClick 289 $yApply
+     Start-Sleep -Milliseconds 3250
+     $v = Invoke-LumenArcProbe Get
+     if ($v.cfg.manual[0] -ne $latitude -or $v.cfg.manual[1] -ne 121 -or $v.state.geo) {
+        throw "First connection lost draft or stale permission applied ($mode)"
+     }
+     "PASS B2 $mode reconnect and B1 manual coordinates supersede pending permission"
+     if ($mode -eq 'button') { Close-TestWindow }
+   }
+   Send-WindowClick 320 275
+   Send-WindowClick 458 275
+   Start-Sleep -Milliseconds 3250
+   $v = Invoke-LumenArcProbe Get
+   if ($v.state.geo -or $v.state.cache -or $v.cfg.manual[0] -ne 32 -or $v.state.status -ne '缓存已清除') {
+       throw 'Stale permission after clear'
+   }
+   Send-WindowClick 320 275
+   Start-Sleep -Milliseconds 3650
+   $v = Invoke-LumenArcProbe Get
+   if (!$v.state.geo -or $v.cfg.manual -or $v.state.cache[0][0] -ne 44.5) { throw 'Fresh permission ignored' }
+   'PASS B1 clear cancels pending permission, new authorization works'
+   Close-TestWindow
+   return
+ }
  Start-TestWindow -Tray
  Save-WindowImage overview
  if($Reconnect){
-   Send-WindowClick 70 182
-   Send-WindowClick 292 436
+   Send-WindowClick 70 193
+   Send-WindowClick 292 435
    Send-WindowKey 51
    Send-WindowKey 49
    Send-WindowKey 9
@@ -169,7 +310,7 @@ try {
    if(!$hostProcess.WaitForExit(3000)){throw 'Simulated host loss failed'}
    Start-Sleep -Milliseconds 7700
    Save-WindowImage disconnected
-   Send-WindowClick 535 158
+   Send-WindowClick 825 104
    Start-Sleep -Milliseconds 950
    $hwnd=[LumenArcWindow]::FindWindow("LumenArc.Host.$tag","LumenArc.Host.$tag")
    $owner=0
@@ -177,7 +318,7 @@ try {
    if(!$owner -or (Get-Process -Id $owner).Path -ne $exe){throw 'Reconnect failed'}
    $hostProcess=Get-Process -Id $owner
    Save-WindowImage reconnected
-   Send-WindowClick 289 510
+   Send-WindowClick 289 506
    $v=Invoke-LumenArcProbe Get
    if($v.cfg.manual[0] -ne 31 -or $v.cfg.manual[1] -ne 121){throw 'Draft after host loss'}
    Test-TrayHost
@@ -187,32 +328,32 @@ try {
    return
  }
  if($Support){
-   Send-WindowClick 74 225
+   Send-WindowClick 74 235
    Save-WindowImage diagnostics
    [IO.File]::AppendAllText("$d/ui.jsonl","{bad-line-private-coordinate`n")
-   Send-WindowClick 835 120
+   Send-WindowClick 822 109
    $file="$d/LumenArc-diagnostics.json"
    $raw=Get-Content $file -Raw
    $report=$raw|ConvertFrom-Json
    if(!$report.'host.jsonl'.Count -or !$report.'ui.jsonl'.Count -or $report.skipped_rows -ne 1 -or $raw -match 'bad-line|manual|cache|latitude|longitude'){throw 'Unsafe diagnostic export'}
-   if($report.version -ne '0.8.0' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
+   if($report.version -ne '0.8.2' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
    $summary=& "$PSScriptRoot/report.ps1" -Path $file -Details
    if(@($summary|Where-Object Process -in 'host','ui').Count -lt 4){throw 'Incomplete offline report'}
-   'PASS mixed 0.6.1, 0.7.0 and 0.8.0 diagnostic export and offline analysis'
-   Send-WindowClick 840 524
+   'PASS mixed 0.6.1, 0.7.0 and 0.8.2 diagnostic export and offline analysis'
+   Send-WindowClick 849 372
    if((Invoke-LumenArcProbe Get).cfg.sampling){throw 'Pause sampling'}
    Save-WindowImage disabled
-   Send-WindowClick 740 120
+   Send-WindowClick 715 109
    Save-WindowImage confirmClear
-   Send-WindowClick 576 370
+   Send-WindowClick 600 375
    if((Get-ChildItem "$d/*.jsonl") -or @(Get-ChildItem "$legacy/*.jsonl").Count -ne 2){throw 'Clear sampling'}
-   Send-WindowClick 840 524
+   Send-WindowClick 849 372
    if(!(Invoke-LumenArcProbe Get).cfg.sampling){throw 'Resume sampling'}
    if((Test-Path "$d/host.previous.jsonl") -or (Test-Path "$d/ui.previous.jsonl")){throw 'History resurfaced'}
    "PASS export, sample privacy, pause, clear and resume"
-   Send-WindowClick 75 610
+   Send-WindowClick 75 608
    Save-WindowImage preferences
-   Send-WindowClick 270 405
+   Send-WindowClick 285 381
    if(!(Test-Path "$d/LumenArc-backup.toml")){throw 'Export configuration'}
    if(Select-String -Path "$d/LumenArc-backup.toml" -Quiet -Pattern 'tray_only'){throw 'Obsolete field exported'}
    $v=Invoke-LumenArcProbe Get
@@ -223,10 +364,10 @@ try {
    Test-TrayHost
    Start-TestWindow
    Start-Sleep -Milliseconds 400
-   Send-WindowClick 75 610
-   Send-WindowClick 365 405
+   Send-WindowClick 75 608
+   Send-WindowClick 399 381
    Save-WindowImage import
-   Send-WindowClick 576 378
+   Send-WindowClick 600 385
    if((Invoke-LumenArcProbe Get).cfg.appearance -ne 0 -or !(Test-Path "$d/before-import.toml")){throw 'Import configuration'}
    Close-TestWindow
    Test-TrayHost
@@ -263,14 +404,14 @@ try {
  Save-WindowImage coordinates
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.manual[0] -ne -33.87 -or $v.cfg.manual[1] -ne 151.21){throw 'Coordinates input'}
- Send-WindowClick 528 436
- Send-WindowClick 292 436
+ Send-WindowClick 528 454
+ Send-WindowClick 292 454
  Send-WindowKey 57; Send-WindowKey 49
- Send-WindowClick 289 510
+ Send-WindowClick 289 525
  Save-WindowImage invalidLatitude
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.manual[0] -ne -33.87){throw 'Invalid latitude saved'}
- Send-WindowClick 88 610
+ Send-WindowClick 88 608
  Save-WindowImage settings
  1..3|ForEach-Object {Send-WindowKey 9}
  Send-WindowKey 13
@@ -282,14 +423,14 @@ try {
  Save-WindowImage unsaved
  Send-WindowKey 27
  Save-WindowImage cancelled
- Send-WindowClick 70 182
+ Send-WindowClick 70 193
  Save-WindowImage draftAfterCancel
- Send-WindowClick 528 436
- Send-WindowClick 292 436
+ Send-WindowClick 528 454
+ Send-WindowClick 292 454
  Send-WindowKey 51
  Send-WindowKey 49
  Save-WindowImage amended
- Send-WindowClick 289 510
+ Send-WindowClick 289 525
  Save-WindowImage submitted
  if((Invoke-LumenArcProbe Get).cfg.manual[0] -ne 31){throw 'Cancel close lost draft'}
  Close-TestWindow
@@ -311,20 +452,20 @@ try {
  Save-WindowImage saved
  $v=Invoke-LumenArcProbe Get
  if(($v.cfg.plans.mode -join '') -ne '12' -or $v.cfg.plans[0].times[0] -ne 421){throw 'Plan editing'}
- Send-WindowClick 852 184
+ Send-WindowClick 852 168
  Save-WindowImage popup
- Send-WindowClick 790 347
+ Send-WindowClick 786 333
  Save-WindowImage hour
- Send-WindowClick 866 347
+ Send-WindowClick 870 333
  Save-WindowImage picked
- Send-WindowClick 818 413
+ Send-WindowClick 818 399
  Save-WindowImage offset
  Send-WindowClick 835 609
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.plans[1].offsets[0] -ne 1){throw 'Mouse step'}
  if($v.cfg.plans[0].times[0] -ne 483){throw "Picker expected 08:03, got $($v.cfg.plans[0].times[0]) minutes"}
  "PASS picker and offset step"
- Send-WindowClick 755 183
+ Send-WindowClick 755 168
  foreach($key in 49,57,48,48){Send-WindowKey $key}
  Save-WindowImage conflict
  Send-WindowClick 835 609
@@ -357,19 +498,19 @@ try {
  # Visit location before schedule on a fresh process. Keep both drafts
  # alive while crossing pages, then verify the saved values via the host.
  Start-Sleep -Milliseconds 420
- Send-WindowClick 70 182
+ Send-WindowClick 70 193
  Save-WindowImage locationFirst
- Send-WindowClick 528 436
- Send-WindowClick 292 436
+ Send-WindowClick 528 454
+ Send-WindowClick 292 454
  Send-WindowKey 51
  Send-WindowKey 50
- Send-WindowClick 70 141
- Send-WindowClick 818 413
- Send-WindowClick 70 182
- Send-WindowClick 289 510
+ Send-WindowClick 70 151
+ Send-WindowClick 818 399
+ Send-WindowClick 70 193
+ Send-WindowClick 289 525
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.manual[0] -ne 32 -or $v.cfg.manual[1] -ne 151.21){throw 'Lost coordinate draft'}
- Send-WindowClick 70 141
+ Send-WindowClick 70 151
  Send-WindowClick 835 609
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.plans[1].offsets[0] -ne 2 -or $v.cfg.manual[0] -ne 32){throw 'Lost plan draft'}

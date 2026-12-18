@@ -205,19 +205,24 @@ pub fn clear() -> io::Result<()> {
     }
     Ok(())
 }
-pub fn report(v: &View, connected: bool) -> anyhow::Result<Vec<u8>> {
+fn report_header(v: &View, connected: bool, ui_sample_error: bool) -> serde_json::Value {
     // Re-encode only typed fields. Never blindly include log text or configuration.
-    let mut data = serde_json::json!({
+    serde_json::json!({
         "version":env!("CARGO_PKG_VERSION"),"at":chrono::Utc::now().timestamp(),
         "connected":connected,"started":v.started,"modes":v.cfg.plans.map(|p|p.mode),
         "paused":v.state.paused,"high_contrast":v.high,"watching":v.watching,"tray":v.tray,
-        "storage_error":v.storage_error,"sample_error":v.sample_error,
+        "storage_error":v.storage_error,
+        "sample_error":v.sample_error || ui_sample_error,
+        "host_sample_error":v.sample_error,"ui_sample_error":ui_sample_error,
         "read_or_write_error":v.errors.each_ref().map(Option::is_some),
         "switched":v.state.switched,"conflict":v.conflict,"startup_matches":v.cfg.auto==v.startup,
         "time_unit":"Unix seconds UTC; created_100ns is FILETIME; cpu_100ns cumulative per process",
         "schema":2,"interval_seconds":INTERVAL,"sampling":v.cfg.sampling,
         "memory_unit":"bytes","pages":["overview","schedule","location","diagnostics","settings"]
-    });
+    })
+}
+pub fn report(v: &View, connected: bool, ui_sample_error: bool) -> anyhow::Result<Vec<u8>> {
+    let mut data = report_header(v, connected, ui_sample_error);
     let mut omitted = 0;
     for name in FILES {
         let f = match fs::File::open(dir().join(name)) {
@@ -262,6 +267,21 @@ pub fn export(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_preserves_both_sampling_errors_and_legacy_summary() {
+        for host in [false, true] {
+            for ui in [false, true] {
+                let view = View {
+                    sample_error: host,
+                    ..View::default()
+                };
+                let header = report_header(&view, true, ui);
+                assert_eq!(header["host_sample_error"], host);
+                assert_eq!(header["ui_sample_error"], ui);
+                assert_eq!(header["sample_error"], host || ui);
+            }
+        }
+    }
     #[test]
     fn old_samples_remain_readable_without_inventing_resource_counts() {
         let line = r#"{"at":11,"pid":22,"created_100ns":33,"cpu_100ns":44,"handles":55,"private_ws":66,"commit":77,"total_ws":88,"page":0,"version":[0,6,1],"extra":"not-for-export"}"#;

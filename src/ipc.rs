@@ -21,6 +21,7 @@ pub enum Cmd {
     Show,
     Get,
     Check,
+    RepairStartup,
     Paint(usize, bool),
     Save(Config),
     Import(Config),
@@ -36,8 +37,35 @@ pub enum Cmd {
     #[serde(skip)]
     Found(u64, u32),
 }
+pub const STATE_PENDING: &str = "配置已保存，运行状态写入失败，正在重试";
+pub const BACKUP_FALLBACK: &str = "已导入，原备份无法替换，新备份另存为 ";
+// Plain commands remain readable by old test clients. Track mutations
+// individually so a lost reply can be checked without repeating the write.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Tracked { id: OperationId, command: Cmd },
+    Plain(Cmd),
+}
+pub type OperationId = [u64; 2];
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+pub struct Receipt {
+    pub id: OperationId,
+    pub message: String,
+}
+#[derive(Debug)]
+pub struct Unconfirmed(pub OperationId);
+impl std::fmt::Display for Unconfirmed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("命令已发送，尚未确认执行结果")
+    }
+}
+impl std::error::Error for Unconfirmed {}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct View {
+    #[serde(default)]
+    pub receipt: Option<Receipt>,
     pub started: i64,
     pub next: [Option<(i64, bool)>; 2],
     pub conflict: [bool; 2],
@@ -57,7 +85,16 @@ pub struct View {
     pub high: bool,
     pub startup: bool,
 }
-pub type Tx = Sender<(Cmd, Option<Sender<View>>)>;
+pub fn config_saved(message: &str) -> bool {
+    matches!(message, "已保存" | STATE_PENDING) || message.starts_with(BACKUP_FALLBACK)
+}
+pub struct Reply {
+    pub id: Option<OperationId>,
+    pub result: Sender<View>,
+    pub written: Option<Receiver<()>>,
+}
+pub type Message = (Cmd, Option<Reply>);
+pub type Tx = Sender<Message>;
 fn session() -> u32 {
     let mut s = 0;
     unsafe { assert_ne!(ProcessIdToSessionId(std::process::id(), &mut s), 0) }
@@ -120,6 +157,33 @@ fn read<T: serde::de::DeserializeOwned>(f: &mut File) -> Result<T> {
     Ok(serde_json::from_slice(&d)?)
 }
 pub fn call(c: Cmd) -> Result<View> {
+    if matches!(c, Cmd::Get | Cmd::Check | Cmd::Show | Cmd::Quit) {
+        return exchange(Request::Plain(c));
+    }
+    let seq = {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_OP: AtomicU64 = AtomicU64::new(1);
+        NEXT_OP.fetch_add(1, Ordering::Relaxed)
+    };
+    let id = [
+        (u64::from(std::process::id()) << 32) | (seq & 0xffff_ffff),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default() as u64,
+    ];
+    let result = exchange(Request::Tracked { id, command: c });
+    if result.as_ref().is_err_and(|e| e.is::<Unconfirmed>()) {
+        // Only the single foreground client issues tracked changes. If
+        // replaced by another receipt or a restart, never infer success.
+        if let Ok(mut v) = exchange(Request::Plain(Cmd::Get))
+            && let Some(receipt) = &v.receipt
+            && receipt.id == id
+        {
+            v.msg.clone_from(&receipt.message);
+            return Ok(v);
+        }
+    }
+    result
+}
+fn exchange(request: Request) -> Result<View> {
     use std::os::windows::fs::OpenOptionsExt;
     for _ in 0..100 {
         if let Ok(mut f) = OpenOptions::new()
@@ -128,8 +192,11 @@ pub fn call(c: Cmd) -> Result<View> {
             .security_qos_flags(SECURITY_IDENTIFICATION)
             .open(name())
         {
-            send(&mut f, &c)?;
-            return read(&mut f);
+            send(&mut f, &request)?;
+            return read(&mut f).map_err(|error| match request {
+                Request::Tracked { id, .. } => Unconfirmed(id).into(),
+                Request::Plain(_) => error,
+            });
         }
         thread::sleep(Duration::from_millis(20))
     }
@@ -140,17 +207,33 @@ fn handle(f: &mut File, tx: &Tx) -> Result<()> {
     ensure!(
         unsafe { GetNamedPipeClientSessionId(f.as_raw_handle(), &mut id) } != 0 && id == session()
     );
-    let c: Cmd = read(f)?;
+    let (c, id) = match read::<Request>(f)? {
+        Request::Tracked { id, command } => (command, Some(id)),
+        Request::Plain(c) => (c, None),
+    };
     ensure!(!matches!(
         c,
         Cmd::Found(..) | Cmd::Tick | Cmd::Paint(3.., _) | Cmd::Restore(2..) | Cmd::Retry(2..)
     ));
-    let quit = matches!(c, Cmd::Quit);
     let (s, r) = channel();
-    tx.send((c, Some(s)))?;
+    let (ack, written) = if matches!(c, Cmd::Quit) {
+        let (ack, written) = channel();
+        (Some(ack), Some(written))
+    } else {
+        (None, None)
+    };
+    tx.send((
+        c,
+        Some(Reply {
+            id,
+            result: s,
+            written,
+        }),
+    ))
+    .map_err(|_| anyhow::anyhow!("后台已停止"))?;
     let result = send(f, &r.recv_timeout(Duration::from_secs(2))?);
-    if quit {
-        tx.send((Cmd::Quit, None))?;
+    if let Some(ack) = ack {
+        let _ = ack.send(());
     }
     result
 }

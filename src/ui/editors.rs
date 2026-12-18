@@ -9,8 +9,14 @@ use gpui_kit::component::{
     time_field::{TimeField, TimeFieldEvent, TimeFieldState},
 };
 
-fn pasted_coordinates(item: &ClipboardItem) -> Option<[String; 2]> {
-    pair(&item.text()?)
+impl Edits {
+    fn paste_coordinates(&mut self, item: &ClipboardItem) -> Option<[String; 2]> {
+        let values = pair(&item.text()?)?;
+        // InputState::set_value suppresses InputEvent::Change. Invalidate
+        // any pending permission or Locate reply just as typing would.
+        self.coords += 1;
+        Some(values)
+    }
 }
 
 pub(super) struct Editors {
@@ -53,11 +59,11 @@ pub(super) fn sync_theme(dark: bool, cx: &mut App) {
     }
     let theme = Theme::global_mut(cx);
     let p = Palette::new(dark);
-    theme.radius = px(4.);
+    theme.radius = px(6.);
     theme.font_family = "Microsoft YaHei UI".into();
     theme.ring = rgb(p.accent).into();
-    theme.input = rgb(if dark { 0x646464 } else { 0xb8bec6 }).into();
-    theme.selection = rgba(if dark { 0x60cdff55 } else { 0x0067c030 }).into();
+    theme.input = rgb(if dark { 0x555966 } else { 0xc5cdd9 }).into();
+    theme.selection = rgba(if dark { 0x60cdff4d } else { 0x0067c02b }).into();
 }
 
 impl Editors {
@@ -93,6 +99,7 @@ impl Editors {
             });
             cx.subscribe(&state, move |panel, _, event: &TimeFieldEvent, cx| {
                 let TimeFieldEvent::Change(t) = event;
+                panel.edits.plans += 1;
                 panel.draft.plans[index / 2].times[index % 2] = minutes(*t);
                 panel.note.clear();
                 cx.notify()
@@ -110,6 +117,7 @@ impl Editors {
             });
             cx.subscribe(&state, move |panel, state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    panel.edits.plans += 1;
                     if let Some(n) = offset(&state.read(cx).value()) {
                         panel.draft.plans[index / 2].offsets[index % 2] = n;
                     }
@@ -159,6 +167,7 @@ impl Coordinates {
                 w,
                 move |s, _, event: &InputEvent, w, cx| match event {
                     InputEvent::Change => {
+                        s.edits.coords += 1;
                         s.note.clear();
                         cx.notify();
                     }
@@ -191,25 +200,33 @@ impl Coordinates {
                 .cleanable(true)
                 .disabled(busy)
                 .on_paste(move |item, w, cx| {
-                    let Some(values) = pasted_coordinates(item) else {
-                        return false;
-                    };
-                    let _ = owner.update(cx, |s, cx| {
-                        for (field, value) in s.coords().coordinates.iter().zip(values) {
-                            field.update(cx, |f, cx| f.set_value(value, w, cx));
-                        }
-                        s.note = "已填入两项坐标，请核对后保存".into();
-                        cx.notify()
-                    });
-                    true
+                    owner
+                        .update(cx, |s, cx| {
+                            let Some(values) = s.edits.paste_coordinates(item) else {
+                                return false;
+                            };
+                            for (field, value) in s.coords().coordinates.iter().zip(values) {
+                                field.update(cx, |f, cx| f.set_value(value, w, cx));
+                            }
+                            s.note = "已填入两项坐标，请核对后保存".into();
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false)
                 });
             let hint = error.unwrap_or(["−90° 至 90°", "−180° 至 180°"][i]);
             fields = fields.child(
                 col()
                     .flex_1()
                     .min_w(px(160.))
-                    .gap(px(6.))
-                    .child(label)
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.ink))
+                            .child(label),
+                    )
                     .child(input)
                     .child(
                         p.hint(hint)
@@ -267,8 +284,17 @@ impl Editors {
                     .upgrade()
                     .map(|s| s.read(cx).draft.plans[index / 2].times[index % 2])
                     .unwrap_or(initial);
-                let mut lists = row().items_start().gap(px(8.));
+                let mut lists = row().items_start().gap(px(8.)).p(px(2.));
                 for (part, scroll) in scrolls.iter().enumerate() {
+                    if part == 1 {
+                        lists = lists.child(
+                            div()
+                                .w(px(1.))
+                                .h(px(170.))
+                                .mt(px(4.))
+                                .bg(rgb(p.stroke_subtle)),
+                        );
+                    }
                     let mut list = div()
                         .id(("digits", part))
                         .w(px(68.))
@@ -291,17 +317,20 @@ impl Editors {
                                 .w_full()
                                 .h(px(30.))
                                 .cursor_pointer()
-                                .rounded(px(4.))
+                                .rounded(px(5.))
                                 .text_color(rgb(p.ink))
-                                .hover(move |d| d.bg(rgb(p.hover)))
+                                .hover(move |d| {
+                                    d.bg(rgb(if selected { p.pressed } else { p.hover }))
+                                })
                                 .when(selected, |d| {
                                     d.bg(rgb(p.accent))
                                         .text_color(rgb(p.on_accent))
-                                        .hover(move |d| d.bg(rgb(p.pressed)))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                 })
                                 .child(format!("{n:02}"))
                                 .on_click(cx.listener(move |popup, _, w, cx| {
                                     let _ = owner.update(cx, |panel, cx| {
+                                        panel.edits.plans += 1;
                                         let t = &mut panel.draft.plans[index / 2].times[index % 2];
                                         *t = if part == 0 {
                                             n * 60 + *t % 60
@@ -325,7 +354,13 @@ impl Editors {
                         col()
                             .items_center()
                             .gap(px(5.))
-                            .child(p.hint(["小时", "分钟"][part]))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.muted))
+                                    .child(["小时", "分钟"][part]),
+                            )
                             .child(list.vertical_scrollbar(scroll)),
                     )
                 }
@@ -345,16 +380,21 @@ impl Editors {
 
 #[cfg(test)]
 mod tests {
-    use super::pasted_coordinates;
+    use super::Edits;
     use gpui::ClipboardItem;
     #[test]
     fn paste_recognizes_a_pair_and_leaves_single_values_to_the_editor() {
         let paired = ClipboardItem::new_string("−33.8700， 151.2100".into());
+        let mut edits = Edits::default();
+        let awaiting_permission = edits.coords;
         assert_eq!(
-            pasted_coordinates(&paired),
+            edits.paste_coordinates(&paired),
             Some(["-33.87".into(), "151.21".into()])
         );
+        assert_ne!(edits.coords, awaiting_permission);
+        let after_pair = edits.coords;
         let single = ClipboardItem::new_string("-33.8700".into());
-        assert_eq!(pasted_coordinates(&single), None);
+        assert_eq!(edits.paste_coordinates(&single), None);
+        assert_eq!(edits.coords, after_pair);
     }
 }

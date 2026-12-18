@@ -148,6 +148,42 @@ enum Action {
     Appearance(u8),
     Apply,
 }
+#[derive(Default, Clone, Copy)]
+struct Edits {
+    plans: u64,
+    coords: u64,
+}
+
+// Retain the intent across both IPC timeouts. The current page can be
+// different by the time a receipt is delivered.
+#[derive(Clone, Copy)]
+enum SaveEffect {
+    Mode(usize, u8),
+    Plans,
+    Coordinates,
+    Locate,
+    Import,
+    Other,
+}
+impl SaveEffect {
+    fn for_command(command: &Cmd, current: &Config, page: usize) -> Self {
+        match command {
+            Cmd::Import(_) => Self::Import,
+            Cmd::Locate => Self::Locate,
+            Cmd::Save(c) if page == 0 => (0..2)
+                .find(|&i| c.plans[i].mode != current.plans[i].mode)
+                .map_or(Self::Other, |i| Self::Mode(i, c.plans[i].mode)),
+            Cmd::Save(_) if page == 1 => Self::Plans,
+            Cmd::Save(_) if page == 2 => Self::Coordinates,
+            _ => Self::Other,
+        }
+    }
+}
+struct Pending {
+    id: crate::ipc::OperationId,
+    effect: SaveEffect,
+    edits: Edits,
+}
 struct Panel {
     v: View,
     draft: Config,
@@ -156,6 +192,8 @@ struct Panel {
     next_id: std::cell::Cell<usize>,
     scroll: ScrollHandle,
     revision: u64,
+    pending: Option<Pending>,
+    edits: Edits,
     busy: bool,
     connected: bool,
     confirm: Option<Confirm>,
@@ -193,6 +231,60 @@ impl Drop for Panel {
     }
 }
 impl Panel {
+    fn saved(&mut self, effect: SaveEffect, submitted: Edits, cfg: &Config) {
+        match effect {
+            SaveEffect::Mode(i, mode) if cfg.plans[i].mode == mode => {
+                // Only the selected mode was committed, not the other drafts.
+                self.draft.plans[i].mode = mode;
+            }
+            SaveEffect::Plans => {
+                if submitted.plans == self.edits.plans {
+                    self.draft.plans = cfg.plans;
+                }
+                self.note = "计划已保存".into();
+            }
+            SaveEffect::Coordinates => self.note = "手动坐标已保存".into(),
+            SaveEffect::Locate | SaveEffect::Import => {
+                if submitted.coords == self.edits.coords {
+                    self.coords = None;
+                }
+                if matches!(effect, SaveEffect::Import) {
+                    if submitted.plans == self.edits.plans {
+                        self.editors = None;
+                        self.draft = cfg.clone();
+                    }
+                    self.note = "已导入配置".into();
+                }
+            }
+            _ => {}
+        }
+    }
+    fn reconnected(&mut self, v: &View) {
+        self.note = match self.pending.take() {
+            Some(pending) => match &v.receipt {
+                Some(r) if r.id == pending.id && !r.message.is_empty() => {
+                    if crate::ipc::config_saved(&r.message) {
+                        self.saved(pending.effect, pending.edits, &v.cfg);
+                    }
+                    format!("上次操作结果 · {}", r.message)
+                }
+                Some(r) if r.id == pending.id => "上次操作已处理，请核对当前状态".into(),
+                _ => "上次操作结果无法确认，请核对当前设置后再操作".into(),
+            },
+            None => "已恢复后台连接".into(),
+        };
+    }
+    // Both the reconnect button and the background poll can deliver the
+    // first real configuration. Keep even a partially typed coordinate pair.
+    fn initialize_draft(&mut self, cfg: &Config, cx: &App) {
+        if self.v.started == 0 {
+            self.draft = cfg.clone();
+            self.editors = None;
+            if !self.coords.as_ref().is_some_and(|c| c.dirty(None, cx)) {
+                self.coords = None;
+            }
+        }
+    }
     // Page navigation initializes the controls before any of their actions can run.
     // Keep them alive afterwards, including unsaved input and scroll positions.
     fn editors(&self) -> &Editors {
@@ -202,11 +294,10 @@ impl Panel {
         self.coords.as_ref().expect("location page initialized")
     }
     fn send(&mut self, c: Cmd, cx: &mut Context<Self>) {
-        let save = matches!(c, Cmd::Save(_) | Cmd::Locate);
+        let effect = SaveEffect::for_command(&c, &self.v.cfg, self.page);
+        let edits = self.edits;
         let quit = matches!(c, Cmd::Quit);
-        let importing = matches!(c, Cmd::Import(_));
         let reconnect = matches!(c, Cmd::Check);
-        let locate = matches!(c, Cmd::Locate);
         self.busy = true;
         self.revision += 1;
         cx.spawn(async move |this, cx| {
@@ -216,17 +307,15 @@ impl Panel {
                 s.revision += 1;
                 match result {
                     Ok(v) => {
-                        if s.v.started == 0 {
-                            s.draft = v.cfg.clone();
-                            s.editors = None;
-                            s.coords = None;
+                        s.initialize_draft(&v.cfg, cx);
+                        if !s.connected && reconnect {
+                            s.reconnected(&v);
+                        } else if reconnect && v.msg.is_empty() {
+                            s.note = "已连接后台".into()
                         }
                         s.connected = true;
-                        if importing && v.msg == "已保存" {
-                            s.editors = None;
-                            s.coords = None;
-                            s.draft = v.cfg.clone();
-                            s.note = "已导入配置".into();
+                        if crate::ipc::config_saved(&v.msg) {
+                            s.saved(effect, edits, &v.cfg);
                         }
                         if s.v.cfg.sampling != v.cfg.sampling {
                             s.samples.record(
@@ -236,27 +325,28 @@ impl Panel {
                                 s.page as u8,
                             );
                         }
-                        if reconnect && v.msg.is_empty() {
-                            s.note = "已连接后台".into()
-                        }
-                        if locate && v.msg == "已保存" {
-                            s.coords = None;
-                        }
-                        if v.msg == "已保存" && save && s.page == 2 && !locate {
-                            s.note = "手动坐标已保存".into()
-                        }
-                        if save && v.msg == "已保存" && s.page == 1 {
-                            s.draft = v.cfg.clone();
-                            s.note = "计划已保存".into();
-                        }
                         s.v = v;
                         if quit {
                             cx.quit()
                         }
                     }
-                    Err(_) => {
+                    Err(err) => {
                         s.connected = false;
-                        s.note = "后台未响应，草稿仍保留".into()
+                        if let Some(e) = err.downcast_ref::<crate::ipc::Unconfirmed>() {
+                            s.pending = Some(Pending {
+                                id: e.0,
+                                effect,
+                                edits,
+                            });
+                        }
+                        s.note = if s.pending.is_some() {
+                            "命令已发送，结果待确认。重连后请核对，勿重复提交。"
+                        } else if quit {
+                            "退出结果待确认，请检查托盘状态"
+                        } else {
+                            "后台未响应，草稿仍保留"
+                        }
+                        .into()
                     }
                 }
                 cx.notify()
@@ -325,41 +415,70 @@ impl Panel {
                     let mut cfg = self.v.cfg.clone();
                     cfg.plans[i].mode = m;
                     self.send(Cmd::Save(cfg), cx);
+                } else {
+                    self.draft.plans[i].mode = m;
                 }
-                self.draft.plans[i].mode = m;
             }
             Action::Reset => {
                 self.draft = self.v.cfg.clone();
                 self.editors().reset_times(&self.draft, w, cx);
                 self.note = "已还原到上次保存的计划".into();
             }
-            Action::Coords => {
-                if let Ok(pos) = self.coords().values(cx) {
+            Action::Coords => match self.coords().values(cx) {
+                Ok(pos) => {
                     let mut cfg = self.v.cfg.clone();
                     cfg.manual = Some(pos);
                     self.send(Cmd::Save(cfg), cx)
                 }
-            }
+                Err(err) => self.note = err.into(),
+            },
             Action::Geo => {
                 use windows::Devices::Geolocation::*;
-                if !crate::sandbox()
-                    && let Ok(op) = Geolocator::RequestAccessAsync()
-                {
-                    cx.spawn(async move |this, cx| {
-                        let allowed = op.await == Ok(GeolocationAccessStatus::Allowed);
-                        let _ = this.update(cx, |s, cx| {
-                            if allowed {
+                // A new request, edit, transfer or command supersedes the
+                // pending permission dialog before any Locate is sent.
+                self.revision += 1;
+                let revision = self.revision;
+                let coordinates = self.edits.coords;
+                let host = self.v.started;
+                let manual = self.v.cfg.manual;
+                let op = (!crate::sandbox()).then(Geolocator::RequestAccessAsync);
+                self.note = "正在请求定位权限…".into();
+                cx.spawn(async move |this, cx| {
+                    let allowed = match op {
+                        Some(Ok(op)) => {
+                            op.await.ok().map(|s| s == GeolocationAccessStatus::Allowed)
+                        }
+                        None if crate::dir().join("mock-permission").exists() => {
+                            cx.background_executor().timer(Duration::from_secs(3)).await;
+                            Some(true)
+                        }
+                        _ => None,
+                    };
+                    let _ = this.update(cx, |s, cx| {
+                        if s.revision != revision
+                            || s.edits.coords != coordinates
+                            || s.busy
+                            || !s.connected
+                            || s.v.started != host
+                            || s.v.cfg.manual != manual
+                            || s.confirm.is_some()
+                        {
+                            return;
+                        }
+                        match allowed {
+                            Some(true) => {
+                                s.note.clear();
                                 s.send(Cmd::Locate, cx)
-                            } else {
-                                s.note = "定位未获授权，请在 Windows 设置中检查权限".into();
-                                cx.notify()
                             }
-                        });
-                    })
-                    .detach()
-                } else {
-                    self.note = "无法请求定位，请手填坐标".into()
-                }
+                            Some(false) => {
+                                s.note = "定位未获授权，请在 Windows 设置中检查权限".into()
+                            }
+                            None => s.note = "无法请求定位，请手填坐标".into(),
+                        }
+                        cx.notify()
+                    });
+                })
+                .detach()
             }
             Action::Appearance(value) => {
                 let mut c = self.v.cfg.clone();
@@ -404,6 +523,65 @@ impl Panel {
         }
         cx.notify()
     }
+    fn nav_btn(
+        &self,
+        index: usize,
+        text: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        let p = Palette::new(self.dark);
+        let symbol = ['\u{e80f}', '\u{e787}', '\u{e707}', '\u{e9d9}', '\u{e713}'][index];
+        let bg = if on { p.selected } else { p.shell };
+        let border = if on { p.stroke_subtle } else { p.shell };
+        let action = Action::Page(index);
+        let hotkey = action.clone();
+        div()
+            .id(id)
+            .focusable()
+            .tab_stop(true)
+            .when(id == 0, |d| d.track_focus(&self.focus))
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_start()
+            .h(px(38.))
+            .w_full()
+            .pl(px(5.))
+            .pr(px(10.))
+            .gap(px(10.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .cursor_pointer()
+            .hover(move |d| d.bg(rgb(if on { p.selected } else { p.hover })))
+            .active(move |d| d.bg(rgb(p.selected)))
+            .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .child(
+                div()
+                    .w(px(3.))
+                    .h(px(16.))
+                    .rounded_full()
+                    .when(on, |d| d.bg(rgb(p.accent))),
+            )
+            .child(
+                div()
+                    .text_color(rgb(if on { p.accent } else { p.muted }))
+                    .child(glyph(symbol, 16.)),
+            )
+            .child(text)
+            .focus_visible(move |d| d.border_color(rgb(p.ink)))
+            .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    s.act(hotkey.clone(), w, cx);
+                }
+            }))
+            .on_click(cx.listener(move |s, _, w, cx| s.act(action.clone(), w, cx)))
+    }
     fn btn(
         &self,
         text: &'static str,
@@ -414,14 +592,25 @@ impl Panel {
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         let p = Palette::new(self.dark);
-        let nav = matches!(a, Action::Page(_)) && id < PAGES.len();
         let is_mode = matches!(a, Action::Mode(..) | Action::Appearance(_));
         let toggle = matches!(a, Action::AutoStart | Action::Sampling);
         let primary = matches!(
             a,
             Action::Apply | Action::Coords | Action::Connect | Action::Cancel
         );
+        let destructive = matches!(a, Action::Send(Cmd::Quit) | Action::Erase)
+            || (matches!(a, Action::Accept) && on);
         let paint = matches!(a, Action::Send(Cmd::Paint(0 | 1, _)));
+        // GPUI accepts exactly one hover refinement per element.
+        let hover: Hsla = if (is_mode || paint) && on {
+            rgb(p.control).into()
+        } else if primary {
+            rgb(p.pressed).into()
+        } else if destructive {
+            rgba(p.danger_soft).into()
+        } else {
+            rgb(p.hover).into()
+        };
         let mut control = div()
             .id(id)
             .focusable()
@@ -434,83 +623,82 @@ impl Panel {
             .gap(px(6.))
             .h(px(32.))
             .px(px(12.))
-            .rounded(px(4.))
+            .rounded(px(6.))
             .border_1()
             .border_color(rgb(p.stroke))
             .bg(rgb(p.control))
             .cursor_pointer()
-            .hover(move |d| d.bg(rgb(p.hover)))
+            .hover(move |d| d.bg(hover))
             .active(move |d| d.bg(rgb(p.selected)));
-        if nav {
-            let symbol = ['\u{e80f}', '\u{e787}', '\u{e707}', '\u{e9d9}', '\u{e713}'][id];
-            let bg = if on { p.selected } else { p.shell };
-            control = control
-                .h(px(38.))
-                .w_full()
-                .justify_start()
-                .px(px(0.))
-                .gap(px(11.))
-                .bg(rgb(bg))
-                .border_color(rgb(bg))
-                .rounded(px(5.))
-                .child(
-                    div()
-                        .w(px(3.))
-                        .h(px(17.))
-                        .rounded_full()
-                        .when(on, |d| d.bg(rgb(p.accent))),
-                )
-                .child(glyph(symbol, 16.))
-                .child(text);
-        } else if toggle {
+        if toggle {
             control = control
                 .bg(rgb(p.surface))
                 .border_color(rgb(p.surface))
+                .px(px(6.))
                 .gap(px(10.))
-                .child(text)
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(if on { p.ink } else { p.muted }))
+                        .child(text),
+                )
                 .child(switch(on, p));
         } else {
             if is_mode || paint {
                 let bg = if on { p.control } else { p.track };
                 control = control
-                    .h(px(30.))
-                    .px(px(if self.compact { 8. } else { 13. }))
+                    .h(px(28.))
+                    .px(px(if self.compact { 9. } else { 13. }))
+                    .rounded(px(5.))
                     .bg(rgb(bg))
                     .border_color(rgb(if on { p.stroke } else { bg }))
                     .when(on, |d| {
                         d.text_color(rgb(p.accent))
                             .font_weight(FontWeight::SEMIBOLD)
-                    });
-                if on {
-                    control = control.child(
-                        div()
-                            .absolute()
-                            .bottom(px(0.))
-                            .h(px(3.))
-                            .w(px(18.))
-                            .rounded_full()
-                            .bg(rgb(p.accent)),
-                    )
-                }
+                            .shadow(p.control_shadow())
+                    })
+                    .when(!on, |d| d.text_color(rgb(p.muted)));
             } else if primary {
                 control = control
                     .bg(rgb(p.accent))
                     .border_color(rgb(p.accent))
                     .text_color(rgb(p.on_accent))
-                    .hover(move |d| d.bg(rgb(p.pressed)));
+                    .font_weight(FontWeight::MEDIUM);
+            } else if destructive {
+                control = control
+                    .text_color(rgb(p.danger))
+                    .border_color(rgba((p.danger << 8) | if p.is_dark { 0x45 } else { 0x38 }));
+            } else if on {
+                control = control
+                    .bg(rgba(p.amber_soft))
+                    .border_color(rgba((p.amber << 8) | if p.is_dark { 0x45 } else { 0x38 }))
+                    .text_color(rgb(p.amber))
+                    .font_weight(FontWeight::MEDIUM);
             }
-            let icon = match a {
-                Action::Send(Cmd::Paint(_, true)) => Some('\u{e706}'),
-                Action::Send(Cmd::Paint(_, false)) => Some('\u{e708}'),
-                Action::Send(Cmd::Pause) => Some('\u{e769}'),
-                Action::Send(Cmd::Resume | Cmd::Restore(_)) => Some('\u{e895}'),
-                Action::Logs => Some('\u{e838}'),
-                Action::Apply => Some('\u{e74e}'),
-                Action::Send(Cmd::Quit) => Some('\u{e7e8}'),
-                _ => None,
+            let (icon, icon_color) = match a {
+                Action::Send(Cmd::Paint(_, true)) => (Some('\u{e706}'), Some(p.amber)),
+                Action::Send(Cmd::Paint(_, false)) => (Some('\u{e708}'), Some(p.night)),
+                Action::Send(Cmd::Pause) => (Some('\u{e769}'), None),
+                Action::Send(Cmd::Resume | Cmd::Restore(_)) => (Some('\u{e895}'), None),
+                Action::Logs => (Some('\u{e838}'), None),
+                Action::Apply => (Some('\u{e74e}'), None),
+                Action::Send(Cmd::Quit) => (Some('\u{e7e8}'), Some(p.danger)),
+                Action::Geo => (Some('\u{e81d}'), Some(p.accent)),
+                Action::Page(2) => (Some('\u{e707}'), Some(p.accent)),
+                Action::Connect => (Some('\u{e72c}'), None),
+                Action::Erase => (Some('\u{e74d}'), Some(p.danger)),
+                Action::Transfer(Transfer::Export | Transfer::Report) => (Some('\u{ede1}'), None),
+                Action::Transfer(Transfer::Import) => (Some('\u{e8b5}'), None),
+                _ => (None, None),
             };
             if let Some(code) = icon {
-                control = control.child(glyph(code, 14.))
+                let mut g = glyph(code, 14.);
+                if let Some(tint) = icon_color
+                    && !primary
+                {
+                    g = g.text_color(rgb(tint));
+                }
+                control = control.child(g);
             }
             control = control.child(text);
         }
@@ -553,34 +741,48 @@ impl Render for Panel {
             return self.question(question, p, cx).into_any_element();
         }
         let (family, weight) = wordmark_font();
+        let brand_label = col().gap(px(0.)).child(
+            div()
+                .font_family(family)
+                .font_weight(weight)
+                .text_size(px(if self.compact { 16. } else { 19. }))
+                .child("LumenArc"),
+        );
+        let brand_label = if self.compact {
+            brand_label
+        } else {
+            brand_label.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(p.muted))
+                    .child("晨昏线"),
+            )
+        };
         let mut nav = col()
-            .w(px(if self.compact { 142. } else { 186. }))
+            .w(px(if self.compact { 142. } else { 188. }))
             .flex_none()
             .p(px(10.))
-            .pt(px(22.))
+            .pt(px(20.))
+            .pb(px(12.))
             .gap(px(4.))
             .child(
                 row()
-                    .px(px(if self.compact { 4. } else { 12. }))
-                    .mb(px(20.))
-                    .gap(px(if self.compact { 6. } else { 9. }))
-                    .child(brand(if self.compact { 22. } else { 27. }))
-                    .child(
-                        div()
-                            .font_family(family)
-                            .font_weight(weight)
-                            .text_size(px(if self.compact { 16. } else { 21. }))
-                            .child("LumenArc"),
-                    ),
+                    .px(px(if self.compact { 4. } else { 10. }))
+                    .mb(px(18.))
+                    .gap(px(if self.compact { 7. } else { 10. }))
+                    .child(brand(if self.compact { 22. } else { 28. }))
+                    .child(brand_label),
             );
         for (i, name) in PAGES.iter().enumerate() {
             if i == 4 {
-                nav = nav.child(div().flex_1()).child(p.rule())
+                nav = nav
+                    .child(div().flex_1())
+                    .child(div().w_full().h(px(1.)).my(px(4.)).bg(rgb(p.stroke)));
             }
-            nav = nav.child(self.btn(name, Action::Page(i), self.page == i, cx));
+            nav = nav.child(self.nav_btn(i, name, self.page == i, cx));
         }
-        let (state, paused) = if !self.connected {
-            ("后台未连接", true)
+        let (state, tone) = if !self.connected {
+            ("后台未连接", StatusTone::Error)
         } else if v.storage_error
             || v.errors.iter().any(Option::is_some)
             || !v.tray
@@ -588,47 +790,93 @@ impl Render for Panel {
             || v.sample_error
             || self.samples.failed
         {
-            ("需要检查", true)
+            ("需要检查", StatusTone::Warn)
         } else if v.high {
-            ("高对比度下暂停", true)
+            ("高对比度下暂停", StatusTone::Warn)
         } else if v.state.paused {
-            ("自动切换已暂停", true)
+            ("自动切换已暂停", StatusTone::Warn)
         } else {
-            ("后台运行中", false)
+            ("后台运行中", StatusTone::Ok)
         };
         let mut body = col()
             .px(px(pad))
-            .pt(px(23.))
-            .pb(px(24.))
-            .gap(px(14.))
+            .pt(px(20.))
+            .pb(px(20.))
+            .gap(px(12.))
             .child(
                 row()
                     .justify_between()
-                    .mb(px(4.))
+                    .mb(px(2.))
                     .child(
                         div()
-                            .text_size(px(28.))
+                            .text_size(px(26.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(PAGES[self.page]),
                     )
-                    .child(p.status(state, paused)),
+                    .child(p.status(state, tone)),
             );
         if !self.connected {
             body = body.child(
                 p.card()
-                    .child("无法连接后台，当前显示上次读取的状态。")
-                    .child(self.btn("重新连接", Action::Connect, false, cx)),
+                    .border_color(rgba((p.danger << 8) | if p.is_dark { 0x44 } else { 0x35 }))
+                    .child(
+                        row()
+                            .justify_between()
+                            .child(
+                                row()
+                                    .gap(px(10.))
+                                    .child(p.icon_badge('\u{e7ba}', p.danger_soft, p.danger))
+                                    .child("无法连接后台，当前显示上次读取的状态。"),
+                            )
+                            .child(self.btn("重新连接", Action::Connect, false, cx)),
+                    ),
             );
         }
         if v.storage_error {
-            body = body.child(p.hint("文件读写异常，请检查数据目录权限。"))
+            body = body.child(
+                row()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgba(p.amber_soft))
+                    .border_1()
+                    .border_color(rgba((p.amber << 8) | if p.is_dark { 0x3a } else { 0x2c }))
+                    .gap(px(8.))
+                    .child(div().text_color(rgb(p.amber)).child(glyph('\u{e7ba}', 15.)))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.amber))
+                            .child("文件读写异常，请检查数据目录权限。"),
+                    ),
+            );
         }
         for (i, error) in v.errors.iter().enumerate() {
             if let Some(error) = error {
                 body = body.child(
                     row()
                         .justify_between()
-                        .child(div().text_color(rgb(p.danger)).child(error.clone()))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .bg(rgba(p.danger_soft))
+                        .border_1()
+                        .border_color(rgba((p.danger << 8) | if p.is_dark { 0x3a } else { 0x2c }))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .text_color(rgb(p.danger))
+                                        .child(glyph('\u{e783}', 15.)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .text_color(rgb(p.danger))
+                                        .child(error.clone()),
+                                ),
+                        )
                         .child(self.btn("重试", Action::Send(Cmd::Retry(i)), false, cx)),
                 )
             }
@@ -650,27 +898,44 @@ impl Render for Panel {
                     div()
                         .font_family("Segoe UI")
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(30.))
+                        .text_size(px(32.))
                         .child(now.format("%H:%M").to_string()),
                 );
             let mut header = row().justify_between().child(clock);
             if pos.is_some() {
-                let mut times = row().gap(px(if self.compact { 16. } else { 36. }));
-                for (j, (code, label, tint)) in
-                    [('\u{e706}', "日出", p.amber), ('\u{e708}', "日落", p.night)]
-                        .into_iter()
-                        .enumerate()
+                let mut times = row().gap(px(if self.compact { 8. } else { 12. }));
+                for (j, (code, label, bg, tint)) in [
+                    ('\u{e706}', "日出", p.amber_soft, p.amber),
+                    ('\u{e708}', "日落", p.night_soft, p.night),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     times = times.child(
                         row()
-                            .child(div().text_color(rgb(tint)).child(glyph(code, 22.)))
+                            .px(px(if self.compact { 10. } else { 12. }))
+                            .py(px(8.))
+                            .gap(px(9.))
+                            .rounded(px(8.))
+                            .bg(rgb(p.surface_alt))
+                            .border_1()
+                            .border_color(rgb(p.stroke_subtle))
+                            .child(p.icon_badge(code, bg, tint))
                             .child(
-                                col().gap(px(1.)).child(p.hint(label)).child(
-                                    div()
-                                        .text_size(px(19.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child(time(sc.today[j], false)),
-                                ),
+                                col()
+                                    .gap(px(0.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(p.muted))
+                                            .child(label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(18.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child(time(sc.today[j], false)),
+                                    ),
                             ),
                     );
                 }
@@ -687,14 +952,16 @@ impl Render for Panel {
             body = body
                 .child(
                     p.card()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .child(header)
                         .child(daylight(&sc, now, p)),
                 )
                 .child(
                     div()
-                        .mt(px(6.))
+                        .mt(px(2.))
+                        .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(p.muted))
                         .child("颜色模式"),
                 );
         }
@@ -744,19 +1011,22 @@ impl Render for Panel {
                 let mut card = p.card().child(
                     row()
                         .justify_between()
-                        .child(heading(icon, name))
+                        .child(p.heading_tinted(icon, name, p.accent_soft, p.accent))
                         .child(modes),
                 );
-                let description = p
-                    .hint(detail)
-                    .when(invalid, |d| d.text_color(rgb(p.danger)));
+                let description = if held.is_some() {
+                    p.badge(p.amber_soft, p.amber, detail)
+                } else {
+                    p.hint(detail)
+                        .when(invalid, |d| d.text_color(rgb(p.danger)))
+                };
                 if self.page == 0 {
                     let actual = v.actual[i];
                     let picker = p
                         .group()
                         .child(self.btn("浅色", Action::Send(Cmd::Paint(i, true)), actual, cx))
                         .child(self.btn("深色", Action::Send(Cmd::Paint(i, false)), !actual, cx));
-                    let mut controls = row().child(picker);
+                    let mut controls = row().gap(px(8.)).child(picker);
                     if held.is_some() {
                         controls = controls.child(self.btn(
                             "恢复此项",
@@ -778,15 +1048,22 @@ impl Render for Panel {
                             } else {
                                 ["日出偏移", "日落偏移"][j].into()
                             };
+                            let (sym, tint) = if j == 0 {
+                                ('\u{e706}', p.amber)
+                            } else {
+                                ('\u{e708}', p.night)
+                            };
                             let left = row()
-                                .child(glyph(if j == 0 { '\u{e706}' } else { '\u{e708}' }, 16.))
+                                .gap(px(8.))
+                                .child(div().text_color(rgb(tint)).child(glyph(sym, 16.)))
                                 .child(label);
                             let index = i * 2 + j;
                             let controls = if fixed {
                                 self.editors().time(index, invalid, p, self.busy, cx)
                             } else {
                                 row()
-                                    .child(p.hint(format!(
+                                    .gap(px(8.))
+                                    .child(p.muted_badge(format!(
                                         "今日 {}",
                                         if invalid {
                                             "—".into()
@@ -795,67 +1072,108 @@ impl Render for Panel {
                                         }
                                     )))
                                     .child(self.editors().offset(index, self.busy))
-                                    .child("分钟")
+                                    .child(p.hint("分钟"))
                             };
                             card = card.child(row().justify_between().child(left).child(controls))
                         }
                     }
-                    card = card.child(
+                    card = card.child(p.rule()).child(
                         row()
                             .justify_between()
                             .child(description)
-                            .child(p.hint(format!("当前为{}", color(v.actual[i])))),
+                            .child(p.muted_badge(format!("当前为{}", color(v.actual[i])))),
                     );
                 }
                 body = body.child(card)
             }
             if self.page == 0 {
                 let paint = row()
+                    .gap(px(8.))
                     .child(self.btn("全部浅色", Action::Send(Cmd::Paint(2, true)), false, cx))
                     .child(self.btn("全部深色", Action::Send(Cmd::Paint(2, false)), false, cx));
                 let pause = row()
-                    .child(self.btn("暂停", Action::Send(Cmd::Pause), false, cx))
+                    .gap(px(8.))
+                    .child(self.btn("暂停", Action::Send(Cmd::Pause), v.state.paused, cx))
                     .child(self.btn("恢复计划", Action::Send(Cmd::Resume), false, cx));
-                body = body.child(row().justify_between().child(paint).child(pause))
+                body = body.child(
+                    row()
+                        .justify_between()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.stroke))
+                        .shadow(p.card_shadow())
+                        .child(paint)
+                        .child(pause),
+                )
             }
         } else if self.page == 2 {
-            let status = if v.state.status.is_empty() {
+            let status = if cfg.manual.is_some() {
+                "已使用手动位置"
+            } else if v.state.status.is_empty() {
                 "尚未请求权限"
             } else {
                 &v.state.status
             };
-            let position = pos
-                .map(|x| format!("纬度 {}°     经度 {}°", x[0], x[1]))
-                .unwrap_or("暂无位置".into());
-            let source = if cfg.manual.is_some() {
-                "手动坐标"
+            let source_badge = if cfg.manual.is_some() {
+                p.badge(p.accent_soft, p.accent, "手动坐标")
+            } else if !v.state.geo && v.state.cache.is_some() {
+                p.badge(p.amber_soft, p.amber, "仅使用定位缓存")
             } else if v.state.cache.is_some() {
-                "Windows 定位"
+                p.badge(p.success_soft, p.success, "Windows 定位")
             } else {
-                "未设置"
+                p.muted_badge("未设置")
+            };
+            let coords_display = if let Some(x) = pos {
+                row()
+                    .gap(px(10.))
+                    .child(p.stat_tile("纬度", format!("{}°", x[0])))
+                    .child(p.stat_tile("经度", format!("{}°", x[1])))
+            } else {
+                row()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(7.))
+                    .bg(rgb(p.surface_alt))
+                    .border_1()
+                    .border_color(rgb(p.stroke_subtle))
+                    .child(p.hint("暂无位置 · 请使用 Windows 定位或在下方手动输入坐标"))
             };
             body = body.child(
                 p.card()
                     .child(
                         row()
                             .justify_between()
-                            .child(heading('\u{e707}', "当前位置"))
-                            .child(p.hint(source)),
+                            .child(p.heading_tinted(
+                                '\u{e707}',
+                                "当前位置",
+                                p.accent_soft,
+                                p.accent,
+                            ))
+                            .child(source_badge),
                     )
-                    .child(position)
+                    .child(coords_display)
                     .child(p.rule())
                     .child(
                         row()
                             .justify_between()
-                            .child(status.to_string())
-                            .child(p.hint(format!(
-                                "上次定位   {}",
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(status.to_string()),
+                            )
+                            .child(p.muted_badge(format!(
+                                "上次定位 {}",
                                 time(v.state.cache.map(|x| x.1), true)
                             ))),
                     )
                     .child(
                         row()
-                            .child(self.btn("使用 Windows 定位", Action::Geo, true, cx))
+                            .gap(px(8.))
+                            .child(self.btn("使用 Windows 定位", Action::Geo, false, cx))
                             .child(self.btn("清除缓存", Action::Send(Cmd::Clear), false, cx)),
                     ),
             );
@@ -878,17 +1196,34 @@ impl Render for Panel {
                 );
                 actions = actions.child(
                     row()
+                        .gap(px(8.))
+                        .px(px(11.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .bg(rgb(p.surface_alt))
+                        .border_1()
+                        .border_color(rgb(p.stroke_subtle))
                         .child(p.hint("本机时间"))
-                        .child(div().text_color(rgb(p.amber)).child(glyph('\u{e706}', 16.)))
-                        .child(time(solar.today[0], false))
-                        .child(div().text_color(rgb(p.night)).child(glyph('\u{e708}', 16.)))
-                        .child(time(solar.today[1], false)),
+                        .child(div().text_color(rgb(p.amber)).child(glyph('\u{e706}', 15.)))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(time(solar.today[0], false)),
+                        )
+                        .child(div().text_color(rgb(p.night)).child(glyph('\u{e708}', 15.)))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(time(solar.today[1], false)),
+                        ),
                 );
             }
             body = body
                 .child(
                     p.card()
-                        .child(heading('\u{e70f}', "手动输入"))
+                        .child(p.heading_tinted('\u{e70f}', "手动输入", p.accent_soft, p.accent))
                         .child(p.hint("南纬和西经填负数。可在任一框粘贴“纬度, 经度”。"))
                         .child(fields)
                         .child(actions),
@@ -908,7 +1243,7 @@ impl Render for Panel {
                     cx,
                 ));
             }
-            let mut startup = row().child(self.btn(
+            let mut startup = row().gap(px(8.)).child(self.btn(
                 if cfg.auto { "已开启" } else { "已关闭" },
                 Action::AutoStart,
                 cfg.auto,
@@ -917,62 +1252,100 @@ impl Render for Panel {
             if cfg.auto != v.startup {
                 startup = startup.child(self.btn(
                     "修复自启路径",
-                    Action::Send(Cmd::Save(cfg.clone())),
+                    Action::Send(Cmd::RepairStartup),
                     false,
                     cx,
                 ))
             }
             let appearance = row()
                 .justify_between()
-                .child(heading('\u{e790}', "界面外观"))
+                .child(
+                    row()
+                        .gap(px(10.))
+                        .child(p.icon_badge('\u{e790}', p.accent_soft, p.accent))
+                        .child(
+                            col()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(15.5))
+                                        .child("界面外观"),
+                                )
+                                .child(p.hint("管理界面的浅色或深色主题")),
+                        ),
+                )
                 .child(themes);
             let login = row()
                 .justify_between()
-                .child(heading('\u{e7e8}', "登录时自动启动"))
+                .child(p.heading_tinted('\u{e7e8}', "登录时自动启动", p.accent_soft, p.accent))
                 .child(startup);
             let about = row()
                 .justify_between()
-                .child(heading('\u{e946}', "关于晨昏线"))
-                .child(p.hint(concat!(
-                    "LumenArc  ",
+                .child(
+                    row().gap(px(10.)).child(brand(26.)).child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(15.5))
+                            .child("关于晨昏线"),
+                    ),
+                )
+                .child(p.muted_badge(concat!(
+                    "LumenArc ",
                     env!("CARGO_PKG_VERSION"),
-                    "   ·   Windows x64"
+                    " · Windows x64"
                 )));
             let actions = row()
+                .gap(px(8.))
                 .child(self.btn("打开日志目录", Action::Logs, false, cx))
                 .child(self.btn("退出晨昏线", Action::Send(Cmd::Quit), false, cx));
-            body =
-                body.child(p.card().child(appearance))
-                    .child(
-                        p.card().child(login).child(
-                            p.hint("后台运行时仅显示托盘图标。点击托盘图标可重新打开窗口。"),
-                        ),
-                    )
-                    .child(
-                        p.card()
-                            .child(heading('\u{e8b7}', "配置备份"))
-                            .child(p.hint(
+            body = body
+                .child(p.card().child(appearance))
+                .child(
+                    p.card()
+                        .gap(px(10.))
+                        .child(login)
+                        .child(p.hint("后台运行时仅显示托盘图标。点击托盘图标可重新打开窗口。")),
+                )
+                .child(
+                    p.card()
+                        .gap(px(10.))
+                        .child(p.heading_tinted('\u{e8b7}', "配置备份", p.accent_soft, p.accent))
+                        .child(
+                            p.hint(
                                 "导出已保存的计划、外观和手动坐标。导入保留本机自启与采样设置。",
-                            ))
-                            .child(
-                                row()
-                                    .child(self.btn(
-                                        "导出配置",
-                                        Action::Transfer(Transfer::Export),
-                                        false,
-                                        cx,
-                                    ))
-                                    .child(self.btn(
-                                        "导入配置",
-                                        Action::Transfer(Transfer::Import),
-                                        false,
-                                        cx,
-                                    )),
                             ),
-                    )
-                    .child(p.card().child(about).child(actions));
+                        )
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(self.btn(
+                                    "导出配置",
+                                    Action::Transfer(Transfer::Export),
+                                    false,
+                                    cx,
+                                ))
+                                .child(self.btn(
+                                    "导入配置",
+                                    Action::Transfer(Transfer::Import),
+                                    false,
+                                    cx,
+                                )),
+                        ),
+                )
+                .child(
+                    p.card()
+                        .gap(px(12.))
+                        .child(about)
+                        .child(p.rule())
+                        .child(actions),
+                );
         }
-        let message = if !self.note.is_empty() {
+        let message = if v.msg == crate::ipc::STATE_PENDING
+            || v.msg.starts_with(crate::ipc::BACKUP_FALLBACK)
+        {
+            v.msg.as_str()
+        } else if !self.note.is_empty() {
             self.note.as_str()
         } else if v.msg == "已保存" {
             ""
@@ -1004,18 +1377,21 @@ impl Render for Panel {
                     .flex_none()
                     .px(px(pad))
                     .py(px(10.))
+                    .gap(px(8.))
                     .border_t_1()
                     .border_color(rgb(p.stroke))
                     .bg(rgb(p.surface))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(p.accent)))
                     .child(p.hint(message.to_owned())),
             );
         }
         if self.page == 1 {
+            let has_changes = self.draft.plans != cfg.plans;
             let status = if invalid_plan {
                 "请修正时间或偏移"
             } else if !message.is_empty() {
                 message
-            } else if self.draft.plans != cfg.plans {
+            } else if has_changes {
                 "有未保存的更改"
             } else {
                 "24 小时制 · 正数延后，负数提前"
@@ -1026,20 +1402,33 @@ impl Render for Panel {
                     button.opacity(0.5).cursor_not_allowed()
                 });
             let reset = self.btn("还原", Action::Reset, false, cx);
+            let status_view = row()
+                .gap(px(8.))
+                .when(invalid_plan || has_changes, |r| {
+                    r.child(div().size(px(7.)).rounded_full().bg(rgb(if invalid_plan {
+                        p.danger
+                    } else {
+                        p.amber
+                    })))
+                })
+                .child(
+                    p.hint(status)
+                        .when(invalid_plan, |d| d.text_color(rgb(p.danger)))
+                        .when(!invalid_plan && has_changes, |d| {
+                            d.text_color(rgb(p.amber)).font_weight(FontWeight::MEDIUM)
+                        }),
+                );
             content = content.child(
                 row()
                     .flex_none()
                     .justify_between()
                     .px(px(pad))
-                    .py(px(15.))
+                    .py(px(13.))
                     .bg(rgb(p.surface))
                     .border_t_1()
                     .border_color(rgb(p.stroke))
-                    .child(
-                        p.hint(status)
-                            .when(invalid_plan, |d| d.text_color(rgb(p.danger))),
-                    )
-                    .child(row().child(reset).child(save)),
+                    .child(status_view)
+                    .child(row().gap(px(8.)).child(reset).child(save)),
             );
         }
         div()
@@ -1072,7 +1461,12 @@ impl Render for Panel {
 pub fn run() {
     crate::background::log("管理进程启动");
     let first_revision = crate::host_revision();
-    let initial = std::thread::spawn(|| call(Cmd::Get));
+    let initial = std::thread::spawn(|| {
+        if crate::sandbox() && crate::dir().join("mock-first-disconnect").exists() {
+            anyhow::bail!("测试首次连接失败");
+        }
+        call(Cmd::Get)
+    });
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -1193,20 +1587,19 @@ pub fn run() {
                                                 return;
                                             }
                                             if !s.connected {
-                                                s.note = "已恢复后台连接".into()
+                                                s.reconnected(&v)
                                             }
-                                            if s.v.started == 0 {
-                                                s.draft = v.cfg.clone();
-                                                s.editors = None;
-                                                s.coords = None;
-                                            }
+                                            s.initialize_draft(&v.cfg, cx);
                                             s.connected = true;
                                             minute = now;
                                             s.v = v;
                                             cx.notify()
                                         } else {
+                                            s.revision += 1;
                                             s.connected = false;
-                                            s.note = "后台连接中断，草稿仍保留".into();
+                                            if s.pending.is_none() {
+                                                s.note = "后台连接中断，草稿仍保留".into();
+                                            }
                                             cx.notify()
                                         }
                                     })
@@ -1228,6 +1621,8 @@ pub fn run() {
                             next_id: Default::default(),
                             scroll: ScrollHandle::new(),
                             revision: 0,
+                            pending: None,
+                            edits: Edits::default(),
                             busy: false,
                             connected,
                             confirm: None,

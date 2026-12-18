@@ -12,6 +12,257 @@ fn plan(mode: u8) -> Plan {
     }
 }
 #[test]
+fn fresh_location_is_not_vetoed_by_a_conflicting_winter_cache() {
+    let at = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+    let mut cfg = Config {
+        manual: Some([0., 0.]),
+        ..Config::default()
+    };
+    cfg.plans[0] = Plan {
+        offsets: [120, -120],
+        ..plan(2)
+    };
+    let mut automatic = cfg.clone();
+    automatic.manual = None;
+    let mut state = State {
+        cache: Some(([65., 0.], at.timestamp())),
+        ..State::default()
+    };
+    assert!(automatic.solar_conflict(&cfg, &state, at, false));
+    assert!(!automatic.solar_conflict(&cfg, &state, at, true));
+    let stale = schedule(at, automatic.plans[0], automatic.pos(&state));
+    assert!(stale.clash);
+    assert!(!decide(
+        &mut state,
+        0,
+        at.timestamp(),
+        &stale,
+        false,
+        None,
+        false
+    ));
+    state.cache = Some(([1., 0.], at.timestamp()));
+    let fresh = schedule(at, automatic.plans[0], automatic.pos(&state));
+    assert!(!fresh.clash);
+    assert!(decide(
+        &mut state,
+        0,
+        at.timestamp(),
+        &fresh,
+        false,
+        None,
+        false
+    ));
+}
+
+#[test]
+fn high_contrast_exit_survives_restart_without_hiding_later_external_changes() {
+    let mut state: State = serde_json::from_str(r#"{"last":[true,true]}"#).unwrap();
+    state.observe_contrast(false);
+    assert_eq!(state.last, [Some(true); 2]); // Legacy normal restart.
+    state.observe_contrast(true);
+    let mut state: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    state.observe_contrast(false);
+    assert_eq!(state.last, [None; 2]);
+    let at = now();
+    let sc = schedule(at, plan(1), None);
+    assert!(decide(
+        &mut state,
+        0,
+        at.timestamp(),
+        &sc,
+        false,
+        None,
+        false
+    ));
+    assert!(state.holds[0].is_none());
+    state.last[0] = Some(true);
+    state.observe_contrast(false);
+    assert_eq!(state.last, [Some(true), None]);
+    assert!(!decide(
+        &mut state,
+        0,
+        at.timestamp() + 1,
+        &sc,
+        false,
+        None,
+        false
+    ));
+    assert!(state.holds[0].is_some());
+}
+
+#[test]
+fn plan_revisions_keep_unrelated_overrides_and_invalidate_stale_observations() {
+    let cfg = Config {
+        plans: [plan(1), plan(2)],
+        ..Default::default()
+    };
+    let mut edited = cfg.clone();
+    edited.appearance = 2;
+    edited.auto = true;
+    edited.sampling = false;
+    assert_eq!(cfg.next_revisions(&edited, [3, 5]), [3, 5]);
+    edited.manual = Some([31., 121.]);
+    let revisions = cfg.next_revisions(&edited, [3, 5]);
+    assert_eq!(revisions, [3, 6]);
+    let mut s = State {
+        plan_revisions: [3, 5],
+        holds: [Some((true, 200)); 2],
+        hold_since: [Some(100); 2],
+        last: [Some(true); 2],
+        paused: true,
+        ..Default::default()
+    };
+    s.bind_plans(revisions);
+    assert_eq!(s.holds, [Some((true, 200)), None]);
+    assert_eq!(s.hold_since, [Some(100), None]);
+    assert_eq!(s.last, [Some(true), None]);
+    assert!(s.paused);
+    // Even changing back before the next successful state write must
+    // invalidate a snapshot from the first configuration.
+    assert_eq!(edited.next_revisions(&cfg, revisions), [3, 7]);
+}
+
+#[test]
+fn solar_refresh_tracks_the_first_event_after_the_override() {
+    let start = now();
+    let solar = plan(2);
+    let initial = schedule(start, solar, Some([0., 0.]));
+    for lon in [-15., 15.] {
+        let mut s = State::default();
+        decide(
+            &mut s,
+            0,
+            start.timestamp(),
+            &initial,
+            true,
+            Some(false),
+            false,
+        );
+        s.last[0] = Some(false);
+        let mut s: State = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        let pos = [0., lon];
+        let updated = schedule(start, solar, Some(pos));
+        let end = updated.next.unwrap().0;
+        assert_ne!(initial.next.unwrap().0, end);
+        s.refresh_solar_hold(0, start + Duration::minutes(10), solar, pos);
+        assert_eq!(s.holds[0], Some((false, end)));
+        assert_eq!(s.hold_since[0], Some(start.timestamp()));
+        // At the event the hold expires, even if the requested colour
+        // happens to match the new period.
+        let sc = schedule(DateTime::from_timestamp(end, 0).unwrap(), solar, Some(pos));
+        decide(&mut s, 0, end, &sc, false, None, false);
+        assert!(s.holds[0].is_none() && s.hold_since[0].is_none());
+    }
+}
+
+#[test]
+fn refresh_does_not_renew_expired_or_crossed_events() {
+    let start = now();
+    let p = plan(2);
+    let sc = schedule(start, p, Some([0., 0.]));
+    let old_end = sc.next.unwrap().0;
+    let mut s = State::default();
+    decide(&mut s, 0, start.timestamp(), &sc, true, Some(false), false);
+    let mut expired = s.clone();
+    expired.refresh_solar_hold(
+        0,
+        DateTime::from_timestamp(old_end, 0).unwrap(),
+        p,
+        [0., -15.],
+    );
+    assert!(expired.holds[0].is_none());
+    let moved = [0., 45.];
+    let later = start + Duration::hours(4);
+    assert!(schedule(start, p, Some(moved)).next.unwrap().0 < later.timestamp());
+    assert!(later.timestamp() < old_end);
+    s.refresh_solar_hold(0, later, p, moved);
+    assert!(s.holds[0].is_none());
+    let mut legacy: State =
+        serde_json::from_str(&format!(r#"{{"holds":[[false,{old_end}],null]}}"#)).unwrap();
+    legacy.bind_plans([0; 2]);
+    legacy.refresh_solar_hold(0, later, p, [0., -15.]);
+    assert_eq!(legacy.holds[0], Some((false, old_end)));
+}
+
+#[test]
+fn timezone_change_uses_first_event_in_new_zone_even_after_restart() {
+    let at = now();
+    let p = plan(1);
+    let mut s = State::default();
+    let before = schedule(at, p, None);
+    decide(&mut s, 0, at.timestamp(), &before, true, Some(true), false);
+    s.last[0] = Some(true);
+    let snapshot = serde_json::to_string(&s).unwrap();
+    for hours in [-3, 3] {
+        let mut state: State = serde_json::from_str(&snapshot).unwrap();
+        let zone = FixedOffset::east_opt(hours * 3600).unwrap();
+        let after = (at + Duration::hours(1)).with_timezone(&zone);
+        let sc = schedule(after, p, None);
+        let end = sc.next.unwrap().0;
+        assert_ne!(end, before.next.unwrap().0);
+        assert!(decide(
+            &mut state,
+            0,
+            after.timestamp(),
+            &sc,
+            true,
+            None,
+            false
+        ));
+        assert_eq!(state.holds[0], Some((true, end)));
+        let sc = schedule(zone.timestamp_opt(end, 0).unwrap(), p, None);
+        assert!(!decide(&mut state, 0, end, &sc, true, None, false));
+        assert!(state.holds[0].is_none());
+    }
+    // No intermediate poll before the newly scheduled dark event.
+    let jumped = (at + Duration::hours(5)).with_timezone(&FixedOffset::east_opt(10800).unwrap());
+    assert!(!decide(
+        &mut s,
+        0,
+        jumped.timestamp(),
+        &schedule(jumped, p, None),
+        true,
+        None,
+        false
+    ));
+    assert!(s.holds[0].is_none());
+}
+
+#[test]
+fn rewinding_clock_does_not_skip_repeated_event() {
+    let at = now().with_hour(20).unwrap();
+    let p = plan(1);
+    let mut s = State::default();
+    decide(
+        &mut s,
+        0,
+        at.timestamp(),
+        &schedule(at, p, None),
+        false,
+        Some(true),
+        false,
+    );
+    s.last[0] = Some(true);
+    for (hour, expected) in [(18, true), (19, false)] {
+        let t = at.with_hour(hour).unwrap();
+        assert_eq!(
+            decide(
+                &mut s,
+                0,
+                t.timestamp(),
+                &schedule(t, p, None),
+                true,
+                None,
+                false
+            ),
+            expected
+        );
+    }
+    assert!(s.hold_since[0].is_none());
+}
+
+#[test]
 fn combinations() {
     for a in 0..3 {
         for b in 0..3 {
@@ -70,6 +321,40 @@ fn dateline() {
         }
     }
 }
+#[test]
+fn polar_transition_finds_both_crossings_before_solar_noon() {
+    let day = Utc.with_ymd_and_hms(2026, 9, 25, 0, 0, 0).unwrap();
+    let pos = Some([89.90, 30.]);
+    let dawn = day + Duration::seconds(4 * 3600 + 26 * 60 + 45);
+    let dusk = day + Duration::seconds(9 * 3600 + 39 * 60 + 52);
+    let expected = [Some(dawn.timestamp()), Some(dusk.timestamp())];
+    for (now, light) in [
+        (dawn - Duration::seconds(1), false),
+        (dawn, true),
+        (day + Duration::hours(7), true),
+        (dusk - Duration::seconds(1), true),
+        (dusk, false),
+    ] {
+        let sc = schedule(now, plan(2), pos);
+        assert_eq!(sc.today, expected);
+        assert_eq!(sc.current, Some(light));
+        assert!(!sc.clash);
+        if now < dawn {
+            assert_eq!(sc.next, Some((dawn.timestamp(), true)));
+        } else if now < dusk {
+            assert_eq!(sc.next, Some((dusk.timestamp(), false)));
+        }
+    }
+    let west = FixedOffset::west_opt(5 * 3600).unwrap();
+    let local = (day + Duration::hours(7)).with_timezone(&west);
+    let mut p = plan(2);
+    p.offsets = [-10, 15];
+    let shifted = schedule(local, p, pos);
+    assert_eq!(shifted.today[0], None);
+    assert_eq!(shifted.previous, Some(dawn.timestamp() - 600));
+    assert_eq!(shifted.next, Some((dusk.timestamp() + 900, false)));
+}
+
 #[test]
 fn polar() {
     for lat in [78., -78., 89., -89., 90., -90.] {

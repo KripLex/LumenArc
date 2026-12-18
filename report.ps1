@@ -7,6 +7,13 @@ $report=Get-Content -Raw -LiteralPath $f.FullName|ConvertFrom-Json
 if($null -eq $report.skipped_rows -or !$report.version){throw 'Not a LumenArc diagnostic report'}
 $product=if($report.version -match '^0\.[67]\.'){'Solume'}else{'LumenArc'}
 "$product $($report.version) | connected=$($report.connected) | skipped rows=$($report.skipped_rows)"
+if ($report.sample_error) {
+  if ($null -eq $report.ui_sample_error) {
+    'Sampling error recorded (legacy report)'
+  } else {
+    "Sampling error | host=$($report.host_sample_error) | ui=$($report.ui_sample_error)"
+  }
+}
 function Get-SampleTime($row){
   [DateTimeOffset]::FromUnixTimeSeconds($row.at).ToLocalTime().ToString('s')
 }
