@@ -1,6 +1,6 @@
 #Requires -Version 7
 # Stage a release in a new directory, without touching any prior public files.
-param([string]$Ref='HEAD',[string]$OutputDirectory)
+param([string]$Ref='HEAD',[string]$OutputDirectory,[ValidatePattern('^r[1-9][0-9]*$')][string]$Revision)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $tip=git -C $root rev-parse --verify --end-of-options "$Ref^{commit}"
@@ -15,8 +15,10 @@ git -C $root diff --quiet $tip -- Cargo.lock Cargo.toml build.rs rust-toolchain.
 if($LASTEXITCODE){throw 'Build inputs differ from public source'}
 if(!$OutputDirectory){$OutputDirectory=Join-Path $root ("target/package-$version-"+[guid]::NewGuid())}
 $out=(New-Item -ItemType Directory -Path $OutputDirectory).FullName
-$source="LumenArc-$version-source.zip"
-$portable="LumenArc-$version-windows-x64.zip"
+# A packaging revision changes the asset names, not the executable version.
+$packageVersion=if($Revision){"$version-$Revision"}else{$version}
+$source="LumenArc-$packageVersion-source.zip"
+$portable="LumenArc-$packageVersion-windows-x64.zip"
 git -C $root -c core.autocrlf=false archive --format=zip -9 "--output=$out/$source" $tip
 if($LASTEXITCODE){throw 'Cannot archive source'}
 & "$PSScriptRoot/privacy-test.ps1" -Archive "$out/$source"

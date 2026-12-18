@@ -82,12 +82,14 @@ pwsh -NoProfile -File .\scripts\performance\startup.ps1 -Runs 7 -SolarReopen -Tr
 ~~~powershell
 .\scripts\release\privacy-test.ps1 -Ref github
 .\scripts\release\privacy-test.ps1 -Binary .\target\release\lumenarc.exe
-.\scripts\release\privacy-test.ps1 -Archive .\dist\LumenArc-0.8.2-windows-x64.zip
+.\scripts\release\privacy-test.ps1 -Archive .\dist\LumenArc-0.8.2-r1-windows-x64.zip
 ~~~
 
 检查范围包括可达历史中的提交邮箱和敏感文件名、发布文件内的个人目录与常见邮箱特征，以及便携包内嵌的源码 ZIP。检查不会上传文件。截图、文档内容和自定义文件仍需人工复核。
 
 ## 发布归档
+
+重建 0.8.2-r1 发布包时，请使用 `pwsh -NoProfile -File .\scripts\release\package.ps1 -Ref v0.8.2-r1 -Revision r1`。修订号同时用于便携包与内嵌源码包的文件名，EXE 版本仍为 0.8.2。先核对草稿中的四个附件与摘要，再发布正式版。
 
 GitHub 分支提供源码、文档、测试脚本和界面截图。验收及性能记录中的 `dist/` 路径指向本地发布归档。构建 EXE 不会自动更新归档。
 

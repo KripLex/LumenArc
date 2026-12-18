@@ -1,8 +1,8 @@
 # 晨昏线 · LumenArc
 
-[![最新正式版](https://img.shields.io/github/v/release/KripLex/LumenArc?label=Release&color=0969da)](https://github.com/KripLex/LumenArc/releases/latest)
+[![最新正式版](https://img.shields.io/github/v/release/KripLex/LumenArc?sort=date&label=Release&color=0969da)](https://github.com/KripLex/LumenArc/releases/latest)
 
-**[下载 Windows x64 便携包](https://github.com/KripLex/LumenArc/releases/download/v0.8.2/LumenArc-0.8.2-windows-x64.zip)** · [最新 Release 与其他下载](https://github.com/KripLex/LumenArc/releases/latest)
+**[下载 Windows x64 便携包](https://github.com/KripLex/LumenArc/releases/download/v0.8.2-r1/LumenArc-0.8.2-r1-windows-x64.zip)** · [最新 Release 与其他下载](https://github.com/KripLex/LumenArc/releases/latest)
 
 晨昏线可以为 Windows 11 的应用和系统界面**分别设置浅色与深色切换计划**。例如，让应用每天 7 点切到浅色、19 点切回深色，让任务栏和开始菜单跟随当地日出日落。
 

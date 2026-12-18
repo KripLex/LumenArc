@@ -1,4 +1,8 @@
-# 晨昏线 · LumenArc 0.8.2 隐私重编译
+# 晨昏线 · LumenArc 0.8.2-r1 发布说明
+
+本次打包使用下方已验收的 0.8.2 隐私重编译版。便携包 `LumenArc-0.8.2-r1-windows-x64.zip` 内附 `LumenArc-0.8.2-r1-source.zip`。独立 EXE 与包内 EXE 一致。请使用 [v0.8.2-r1 发布页](https://github.com/KripLex/LumenArc/releases/tag/v0.8.2-r1) 的 `SHA256SUMS.txt`，下方历史记录中的首次发布哈希仅供对照。
+
+## 0.8.2 隐私重编译
 
 2026-12-18，Windows 11 x64，Rust 1.100.1。版本号与功能保持不变，使用 `scripts/release/build.ps1` 对工程、依赖和构建路径重映射。新版 EXE 为 11,344,896 字节，SHA-256 为 `4FE7BCCD3B37E45B85B1AF2D5FC208BC217D5EC8AD0150B55A73E2874C7D3826`。原版和重编译版的哈希不同，请使用与下载附件配套的校验清单。
 
