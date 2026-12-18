@@ -1,0 +1,6 @@
+/target/
+/.cargo-home/
+/*.log
+/dist/
+/LumenArc-diagnostics*.json
+/LumenArc-backup*.toml

@@ -1,0 +1,28 @@
+param([ValidateSet('smoke','ui','events','migration')][string]$Suite)
+$ErrorActionPreference='Stop'
+. "$PSScriptRoot/test-directory.ps1"
+$exe=Join-Path $PSScriptRoot 'target\release\lumenarc.exe'
+$d=Join-Path $PSScriptRoot ("target\$Suite-"+[guid]::NewGuid())
+Set-LumenArcTestDirectory $d
+function Start-LumenArcHost {
+ $script:hostProcess=Start-Process $exe -ArgumentList '--background' -WindowStyle Hidden -PassThru
+ Start-Sleep -Milliseconds 350
+ if($hostProcess.HasExited){throw 'Test host did not start, close other sandbox runs'}
+}
+function Invoke-LumenArcProbe($Value){
+ $request=ConvertTo-Json -InputObject $Value -Compress -Depth 10
+ $proc=[Diagnostics.ProcessStartInfo]::new($exe)
+ $proc.UseShellExecute=$false
+ $proc.CreateNoWindow=$true
+ $proc.ArgumentList.Add('--probe')
+ $proc.ArgumentList.Add($request)
+ $p=[Diagnostics.Process]::Start($proc)
+ if(!$p.WaitForExit(5000) -or $p.ExitCode){throw "IPC failure $request"}
+ Get-Content "$d/probe.json" -Raw|ConvertFrom-Json
+}
+function Stop-LumenArcHost {
+ if(!$hostProcess.HasExited){
+ Invoke-LumenArcProbe Quit|Out-Null
+ if(!$hostProcess.WaitForExit(3000)){throw 'Exit timeout'}
+ }
+}

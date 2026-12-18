@@ -1,0 +1,3 @@
+# Preserve the exact bytes covered by the release checksums.
+dist/** -text whitespace=cr-at-eol
+LICENSE text eol=lf
