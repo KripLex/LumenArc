@@ -1,6 +1,19 @@
-Required Notice: Copyright (c) 2026 KripLex (https://github.com/KripLex/LumenArc)
+LumenArc — automatic light and dark mode scheduling for Windows 11
+Copyright (C) 2026 KripLex
+https://github.com/KripLex/LumenArc
 
-LumenArc is licensed under the PolyForm Noncommercial License 1.0.0.
-https://polyformproject.org/licenses/noncommercial/1.0.0
+SPDX-License-Identifier: GPL-3.0-only
+
+LumenArc is free software. You can redistribute it and/or modify it
+under the terms of version 3 only of the GNU General Public License
+as published by the Free Software Foundation.
+
+LumenArc is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY, including the implied warranties of
+MERCHANTABILITY and FITNESS FOR A PARTICULAR PURPOSE.
+
+See the accompanying LICENSE file for the full terms of the GNU
+General Public License, version 3, or visit
+https://www.gnu.org/licenses/gpl-3.0.html.
 
 Third-party dependencies retain their respective licenses.
