@@ -1,4 +1,4 @@
-. "$PSScriptRoot/test-host.ps1" -Suite events
+. "$PSScriptRoot/../common/test-host.ps1" -Suite events
 # Keep every change in the test host's disposable directory.
 Start-LumenArcHost
 try {

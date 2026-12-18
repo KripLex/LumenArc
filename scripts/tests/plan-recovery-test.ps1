@@ -1,7 +1,7 @@
 #Requires -Version 7
 # File-backed regression tests. Optionally wait for an actual clock boundary.
 param([switch]$WaitForEvent)
-. "$PSScriptRoot/test-host.ps1" -Suite events
+. "$PSScriptRoot/../common/test-host.ps1" -Suite events
 $root = $d
 function Start-Scenario([string]$Name) {
     $script:d = Join-Path $root $Name

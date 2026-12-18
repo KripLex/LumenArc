@@ -1,7 +1,7 @@
 #Requires -Version 7
 # File-backed host only. No real theme, location or startup changes.
 param([string]$Binary)
-. "$PSScriptRoot/test-host.ps1" -Suite events
+. "$PSScriptRoot/../common/test-host.ps1" -Suite events
 if ($Binary) { $exe = (Resolve-Path -LiteralPath $Binary).Path }
 try {
     "Test directory $d"

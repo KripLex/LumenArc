@@ -1,4 +1,4 @@
-. "$PSScriptRoot/test-host.ps1" -Suite events
+. "$PSScriptRoot/../common/test-host.ps1" -Suite events
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;

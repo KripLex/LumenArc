@@ -1,5 +1,5 @@
 param([int]$IdleSeconds=5)
-. "$PSScriptRoot/test-host.ps1" -Suite smoke
+. "$PSScriptRoot/../common/test-host.ps1" -Suite smoke
 
 Start-LumenArcHost
 try{

@@ -1,5 +1,5 @@
 # Test injected worker failures without geolocation, a permission dialog or a clock change.
-. "$PSScriptRoot/test-host.ps1" -Suite events
+. "$PSScriptRoot/../common/test-host.ps1" -Suite events
 function Wait-LocationResult([string]$Expected) {
   $watch=[Diagnostics.Stopwatch]::StartNew()
   do {
@@ -54,7 +54,7 @@ try {
   "PASS exit during fix, lifecycle records, no coordinates"
   $fixture=[ordered]@{version=($data[0].version -join '.');connected=$false;skipped_rows=0;'host.jsonl'=$data}
   $fixture|ConvertTo-Json -Depth 12|Set-Content "$d/report.json"
-  $summary= & "$PSScriptRoot/report.ps1" -Path "$d/report.json" -Details
+  $summary= & "$PSScriptRoot/../report.ps1" -Path "$d/report.json" -Details
   $hostSummary=$summary|Where-Object Process -eq 'host'
   if($hostSummary.LocationAttempts -ne 6 -or $hostSummary.LocationErrors -ne 2 -or $hostSummary.EndState -ne 'close recorded'){throw 'Bad event summary'}
   if(@($summary|Where-Object Event -like 'location_*').Count -ne 6){throw 'Bad pairs'}

@@ -1,8 +1,8 @@
 param([ValidateSet('smoke','ui','events','migration')][string]$Suite)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/test-directory.ps1"
-$exe=Join-Path $PSScriptRoot 'target\release\lumenarc.exe'
-$d=Join-Path $PSScriptRoot ("target\$Suite-"+[guid]::NewGuid())
+$exe=Join-Path (Resolve-Path "$PSScriptRoot/../..").Path 'target\release\lumenarc.exe'
+$d=Join-Path (Resolve-Path "$PSScriptRoot/../..").Path ("target\$Suite-"+[guid]::NewGuid())
 Set-LumenArcTestDirectory $d
 function Start-LumenArcHost {
  $script:hostProcess=Start-Process $exe -ArgumentList '--background' -WindowStyle Hidden -PassThru

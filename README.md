@@ -9,8 +9,8 @@
 [从源码构建](#从源码构建) · [使用指南](docs/guide.md) · [更新记录](CHANGELOG.md)
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/overview-0.8.2-dark.png">
-  <img src="docs/overview-0.8.2-light.png" alt="晨昏线 v0.8.2 概览，应用使用固定时间，Windows 界面跟随日出日落">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-0.8.2-dark.png">
+  <img src="docs/images/overview-0.8.2-light.png" alt="晨昏线 v0.8.2 概览，应用使用固定时间，Windows 界面跟随日出日落">
 </picture>
 
 ## 快速开始
@@ -25,10 +25,10 @@
 
 ## 从源码构建
 
-GitHub 仓库提供源码、文档和测试。安装 Rust MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK 后，在项目根目录打开 PowerShell。
+GitHub 仓库提供源码、文档和测试。安装 Rust MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK 后，在项目根目录打开 PowerShell 7。
 
 ~~~powershell
-cargo build --release --locked
+pwsh -NoProfile -File .\scripts\release\build.ps1
 .\target\release\lumenarc.exe
 ~~~
 
@@ -36,4 +36,4 @@ cargo build --release --locked
 
 日出日落在本机计算。配置和定位缓存保存在 `%LOCALAPPDATA%\LumenArc`。诊断报告不含坐标，配置备份可能包含手填坐标。性能采样默认开启，可在「诊断」中关闭并清除记录。
 
-[开发与测试](docs/development.md) · [性能记录](PERFORMANCE.md) · [验收记录](VALIDATION.md) · [GPL-3.0-only](LICENSE) · [版权声明](NOTICE)
+[开发与测试](docs/development.md) · [性能记录](docs/performance.md) · [验收记录](docs/validation.md) · [GPL-3.0-only](LICENSE) · [版权声明](NOTICE)

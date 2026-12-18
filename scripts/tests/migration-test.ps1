@@ -1,6 +1,6 @@
 # PowerShell 7. Exercise upgrades using only isolated, file-backed settings.
 param([string]$LegacyBinary)
-. "$PSScriptRoot/test-host.ps1" -Suite migration
+. "$PSScriptRoot/../common/test-host.ps1" -Suite migration
 $root=$d
 $release=$exe
 $legacy="$root/legacy-solume"

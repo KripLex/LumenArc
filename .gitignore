@@ -1,6 +1,38 @@
 /target/
 /.cargo-home/
-/*.log
+# Keep tracked release snapshots. Ignore new local artifacts until selected for release.
 /dist/
-/LumenArc-diagnostics*.json
-/LumenArc-backup*.toml
+
+# Local tooling, sensitive material and diagnostics
+.env
+.env.*
+!.env.example
+.codex/
+.idea/
+.vscode/
+.vs/
+*.pem
+*.key
+*.pfx
+*.p12
+*.bundle
+*.pdb
+*.dmp
+*.ilk
+*.tmp
+*.log
+*.jsonl
+*.broken-*
+Thumbs.db
+Desktop.ini
+
+# Host state and portable backups, including files copied for testing
+/config.toml
+state.json
+before-import*.toml
+config.backup-*
+probe.json
+LumenArc-diagnostics*.json
+LumenArc-backup*.toml
+pipe-name
+.solume-migration-v1

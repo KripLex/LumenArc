@@ -1,5 +1,5 @@
 # Validate the embedded Windows resources without starting the application.
-param([string]$Exe="$PSScriptRoot\target\release\lumenarc.exe",[string]$Icon)
+param([string]$Exe=([IO.Path]::GetFullPath("$PSScriptRoot/../../target/release/lumenarc.exe")),[string]$Icon)
 $ErrorActionPreference='Stop'
 $file=Get-Item -LiteralPath $Exe
 $v=$file.VersionInfo

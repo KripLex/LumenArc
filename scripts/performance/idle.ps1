@@ -1,8 +1,8 @@
 # Run with pwsh -NoProfile -File ./idle.ps1
-param([ValidateRange(1,259200)][int]$Seconds=600,[string]$Exe="$PSScriptRoot\target\release\lumenarc.exe")
+param([ValidateRange(1,259200)][int]$Seconds=600,[string]$Exe=([IO.Path]::GetFullPath("$PSScriptRoot/../../target/release/lumenarc.exe")))
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot/test-directory.ps1"
-$d=Join-Path $PSScriptRoot ("target\idle-"+[guid]::NewGuid())
+. "$PSScriptRoot/../common/test-directory.ps1"
+$d=Join-Path (Resolve-Path "$PSScriptRoot/../..").Path ("target\idle-"+[guid]::NewGuid())
 New-Item -ItemType Directory -Path $d | Out-Null
 Set-LumenArcTestDirectory $d
 Add-Type -TypeDefinition @"

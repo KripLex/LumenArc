@@ -1,10 +1,10 @@
 # Compare process-cold launches with a warm OS file cache. Never read the user's desktop.
-param([string]$Exe="$PSScriptRoot\target\release\lumenarc.exe",
+param([string]$Exe=([IO.Path]::GetFullPath("$PSScriptRoot/../../target/release/lumenarc.exe")),
       [ValidateRange(1,30)][int]$Runs=5,[string]$Compare,
       [ValidateRange(0,60)][int]$HoldSeconds=0,[switch]$SolarReopen,[switch]$TrayReopen)
 $ErrorActionPreference='Stop'
-. "$PSScriptRoot/test-directory.ps1"
-$folder=Join-Path $PSScriptRoot ("target\startup-"+[guid]::NewGuid())
+. "$PSScriptRoot/../common/test-directory.ps1"
+$folder=Join-Path (Resolve-Path "$PSScriptRoot/../..").Path ("target\startup-"+[guid]::NewGuid())
 New-Item -ItemType Directory -Path $folder|Out-Null
 Add-Type -AssemblyName System.Drawing
 Add-Type -TypeDefinition @"

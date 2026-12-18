@@ -1,6 +1,6 @@
 ﻿param([string]$Binary,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery)
 $binaryPath=if ($Binary) { (Resolve-Path -LiteralPath $Binary -ErrorAction Stop).Path }
-. "$PSScriptRoot/test-host.ps1" -Suite ui
+. "$PSScriptRoot/../common/test-host.ps1" -Suite ui
 if ($binaryPath) { $exe=$binaryPath }
 # Only post keys to this isolated UI. Never inject input into the global queue.
 Add-Type -AssemblyName System.Drawing
@@ -227,7 +227,7 @@ try {
      if ($report.host_sample_error -ne $false -or !$report.ui_sample_error -or !$report.sample_error) {
        throw 'UI-only sampling failure missing from exported report'
      }
-     $summary = & "$PSScriptRoot/report.ps1" -Path $file
+     $summary = & "$PSScriptRoot/../report.ps1" -Path $file
      if (!($summary -like '*host=False*ui=True*')) { throw 'Missing offline sampling warning' }
    } finally { $lock.Dispose() }
    Close-TestWindow
@@ -337,7 +337,7 @@ try {
    $report=$raw|ConvertFrom-Json
    if(!$report.'host.jsonl'.Count -or !$report.'ui.jsonl'.Count -or $report.skipped_rows -ne 1 -or $raw -match 'bad-line|manual|cache|latitude|longitude'){throw 'Unsafe diagnostic export'}
    if($report.version -ne '0.8.2' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
-   $summary=& "$PSScriptRoot/report.ps1" -Path $file -Details
+   $summary=& "$PSScriptRoot/../report.ps1" -Path $file -Details
    if(@($summary|Where-Object Process -in 'host','ui').Count -lt 4){throw 'Incomplete offline report'}
    'PASS mixed 0.6.1, 0.7.0 and 0.8.2 diagnostic export and offline analysis'
    Send-WindowClick 849 372

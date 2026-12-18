@@ -1,6 +1,6 @@
 # PowerShell 7. One unique file-backed host per run, no real location requests.
 param([string]$Binary,[ValidateRange(1,100)][int]$Rounds=20,[int]$RestSeconds=12)
-. "$PSScriptRoot/test-host.ps1" -Suite events
+. "$PSScriptRoot/../common/test-host.ps1" -Suite events
 if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
  $caption=if((Get-Item $exe).VersionInfo.ProductName -eq 'Solume'){'Solume · 昼夜'}else{'晨昏线 · LumenArc'}
 Add-Type -TypeDefinition @"

@@ -1,4 +1,4 @@
-. "$PSScriptRoot/test-host.ps1" -Suite ui
+. "$PSScriptRoot/../common/test-host.ps1" -Suite ui
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @"
 using System;
