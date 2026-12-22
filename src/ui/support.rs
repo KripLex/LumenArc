@@ -6,6 +6,7 @@ use std::path::PathBuf;
 pub(super) enum Transfer {
     Import,
     Export,
+    Logs,
     Report,
 }
 pub(super) enum Confirm {
@@ -502,43 +503,46 @@ impl Panel {
             } else {
                 p.badge(p.accent_soft, p.accent, MODES[plan.mode as usize])
             };
-            let mut card = p
-                .card()
-                .flex_1()
-                .min_w(px(240.))
-                .gap(px(10.))
-                .child(
-                    section_header()
-                        .child(p.heading_tinted(
-                            if i == 0 { '\u{e71d}' } else { '\u{e7f4}' },
-                            name,
-                            p.accent_soft,
-                            p.accent,
-                        ))
-                        .child(
-                            row()
-                                .gap(px(6.))
-                                .child(p.theme_pill(v.actual[i], ""))
-                                .child(mode_badge),
+            let mut card =
+                p.card()
+                    .flex_1()
+                    .min_w(px(240.))
+                    .gap(px(10.))
+                    .child(
+                        section_header()
+                            .child(p.heading_tinted(
+                                if i == 0 { '\u{e71d}' } else { '\u{e7f4}' },
+                                name,
+                                p.accent_soft,
+                                p.accent,
+                            ))
+                            .child(
+                                row()
+                                    .gap(px(6.))
+                                    .child(v.color_reading(i).map_or_else(
+                                        || p.muted_badge("未知"),
+                                        |b| p.theme_pill(b, ""),
+                                    ))
+                                    .child(mode_badge),
+                            ),
+                    )
+                    .child(p.rule())
+                    .child(
+                        row().justify_between().child(p.hint("最近成功切换")).child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(last),
                         ),
-                )
-                .child(p.rule())
-                .child(
-                    row().justify_between().child(p.hint("最近成功切换")).child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(last),
-                    ),
-                )
-                .child(
-                    row().justify_between().child(p.hint("下次计划")).child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(reason),
-                    ),
-                );
+                    )
+                    .child(
+                        row().justify_between().child(p.hint("下次计划")).child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(reason),
+                        ),
+                    );
             if let Some((_, t)) = v.state.holds[i] {
                 card = card.child(p.badge(
                     p.amber_soft,
@@ -640,8 +644,12 @@ impl Panel {
     }
     pub(super) fn transfer(&mut self, op: Transfer, cx: &mut Context<Self>) {
         let filename = match op {
-            Transfer::Report => "LumenArc-diagnostics.json",
-            _ => "LumenArc-backup.toml",
+            Transfer::Logs => format!(
+                "LumenArc-{}.log",
+                ZonedDateTime::now().strftime("%Y%m%d-%H%M%S")
+            ),
+            Transfer::Report => "LumenArc-diagnostics.json".to_owned(),
+            _ => "LumenArc-backup.toml".to_owned(),
         };
         let import = matches!(op, Transfer::Import);
         let open = (!crate::sandbox() && import).then(|| {
@@ -652,8 +660,10 @@ impl Panel {
                 prompt: Some("选择晨昏线配置".into()),
             })
         });
-        let save = (!crate::sandbox() && !import)
-            .then(|| cx.prompt_for_new_path(&crate::dir(), Some(filename)));
+        // Interactive installer checks use an isolated profile with the real save dialog.
+        let native_save = !crate::sandbox() || crate::dir().join("test-native-save").is_file();
+        let save = (native_save && !import)
+            .then(|| cx.prompt_for_new_path(&crate::dir(), Some(&filename)));
         let view = self.v.clone();
         let connected = self.connected;
         let ui_sample_error = self.samples.failed;
@@ -674,13 +684,13 @@ impl Panel {
                         Some(crate::dir().join(filename))
                     };
                     let Some(path) = path else { return Ok(None) };
-                    if import {
-                        return diagnostics::read_config(&path).map(|c| Some(Some(c)));
-                    }
-                    let bytes = if matches!(op, Transfer::Report) {
-                        diagnostics::report(&view, connected, ui_sample_error)?
-                    } else {
-                        toml::to_string_pretty(&view.cfg)?.into_bytes()
+                    let bytes = match op {
+                        Transfer::Logs => crate::background::runtime_logs(&crate::dir())?,
+                        Transfer::Report => diagnostics::report(&view, connected, ui_sample_error)?,
+                        Transfer::Export => toml::to_string_pretty(&view.cfg)?.into_bytes(),
+                        Transfer::Import => {
+                            return diagnostics::read_config(&path).map(|c| Some(Some(c)));
+                        }
                     };
                     diagnostics::export(&path, &bytes)?;
                     Ok::<_, anyhow::Error>(Some(None))
@@ -693,6 +703,9 @@ impl Panel {
                     Ok(Some(Some(cfg))) => s.confirm = Some(Confirm::Import(cfg)),
                     Ok(Some(None)) => s.note = "文件已导出".into(),
                     Ok(None) => (),
+                    Err(_) if matches!(op, Transfer::Logs) => {
+                        s.note = "日志导出失败，请检查日志文件或另选新的保存路径".into()
+                    }
                     Err(_) if import => {
                         s.note = "导入失败，请检查 TOML 格式、范围和文件大小".into()
                     }

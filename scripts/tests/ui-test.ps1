@@ -1,4 +1,4 @@
-﻿param([string]$Binary,[string]$UpdateNext,[switch]$Adapters,[switch]$Peripherals,[switch]$RefreshRate,[switch]$SupplyOnly,[switch]$Safety,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery,[switch]$Power,[switch]$Dashboard,[switch]$DisplayChanges,[switch]$Interaction)
+﻿param([string]$Binary,[string]$UpdateNext,[switch]$Adapters,[switch]$Peripherals,[switch]$RefreshRate,[switch]$SupplyOnly,[switch]$Safety,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery,[switch]$Power,[switch]$Dashboard,[switch]$DisplayChanges,[switch]$Interaction,[switch]$Uninstall)
 $binaryPath=if ($Binary) { (Resolve-Path -LiteralPath $Binary -ErrorAction Stop).Path }
 . "$PSScriptRoot/../common/test-host.ps1" -Suite ui
 . "$PSScriptRoot/../common/test-artifact.ps1"
@@ -190,6 +190,88 @@ $originalContext=[LumenArcWindow]::SetThreadDpiAwarenessContext(-4)
 try {
  "Artifacts $d"
  Test-TrayHost
+ if($Uninstall){
+   # Compile the production script against this isolated host's actual mutexes.
+   $tag=([IO.File]::ReadAllText("$d/pipe-name")).Split('.')[-1]
+   if($tag -notmatch '^test-[0-9a-f]{16}$'){throw 'Invalid test instance'}
+   Stop-LumenArcHost
+   $root=(Resolve-Path "$PSScriptRoot/../..").Path
+   $compiler="$root/target/inno-tools/compiler/ISCC.exe"
+   $id="LumenArcCheck-$([guid]::NewGuid())"
+   $key="HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\${id}_is1"
+   $stage=(New-Item -ItemType Directory "$d/stage").FullName
+   $app="$d\安装 目录"
+   $portable=$exe
+   $version=(Get-Item $exe).VersionInfo.ProductVersion
+   Copy-Item $exe "$stage/LumenArc.exe"
+   Copy-Item "$root/dist/LumenArc.ico" $stage
+   foreach($name in 'LICENSE','NOTICE','LICENSE-LUCIDE','LumenArc-source.zip'){
+     [IO.File]::WriteAllText("$stage/$name",'isolated fixture')
+   }
+   $iss=[IO.File]::ReadAllText("$root/scripts/release/LumenArc.iss")
+   $iss=$iss.Replace('AppId=KripLex.LumenArc',"AppId=$id").Replace('Software\Microsoft\Windows\CurrentVersion\Run',"Software\$id")
+   $iss=$iss.Replace('.false',".$tag").Replace('{userprograms}',"$d\Menu").Replace('{userdesktop}',"$d\Desktop")
+   $defaultApp="$d\Default"
+   $iss=$iss.Replace('{localappdata}\Programs\LumenArc',$defaultApp)
+   if(!$iss.Contains("AppId=$id") -or !$iss.Contains("DefaultDirName=$defaultApp") -or !$iss.Contains("DisableDirPage=auto") -or
+      !$iss.Contains("Local\Solume.Host.$tag") -or !$iss.Contains('#define RunKey "Software\'+$id+'"') -or
+      $iss -match '\{userdesktop\}|\{userprograms\}|\{localappdata\}|\.false' -or (Test-Path $key)){throw 'Isolation check failed'}
+   [IO.File]::WriteAllText("$stage/check.iss",$iss.Replace('lzma2/max','zip/1'))
+   & $compiler --no-signing --no-ide-signtools --quiet-progress "--define=AppVersion=$version" "--output-dir=$d" --output-filename=check "$stage/check.iss"
+   if($LASTEXITCODE){throw 'Test compilation failed'}
+   function Invoke-TestSetup($path,$name){
+     $options='/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG="'+$d+'\'+$name+'.log"'
+     if($name -like 'install-*'){$options+=' /DIR="'+$app+'"'}
+     $p=Start-Process -FilePath $path -ArgumentList $options -WindowStyle Hidden -Wait -PassThru
+     $p.ExitCode
+   }
+   $exe="$app\LumenArc.exe"
+   $remove="$app\unins000.exe"
+   try {
+     foreach($case in 'tray','panel','draft','portable'){
+       if((Invoke-TestSetup "$d/check.exe" "install-$case") -ne 0 -or !(Test-Path $key) -or
+          (Get-FileHash $exe).Hash -ne (Get-FileHash $portable).Hash){throw 'Test setup failed'}
+       if($case -eq 'tray'){
+         if((Invoke-TestSetup "$d/check.exe" upgrade) -ne 0 -or (Test-Path $defaultApp) -or
+             (Get-ItemProperty $key).InstallLocation.TrimEnd('\') -ne $app){throw 'Upgrade lost selected directory'}
+         'PASS custom installation path and in-place upgrade'
+       }
+       if($case -eq 'portable'){$exe=$portable}
+       Start-LumenArcHost
+       Test-TrayHost
+       if($case -in 'panel','draft'){
+         Start-TestWindow
+         Start-Sleep -Milliseconds 650
+       }
+       if($case -eq 'draft'){
+         Send-WindowClick 70 176
+         Send-WindowClick 745 109
+         # Cancel the app's unsaved-draft prompt while silent uninstall waits.
+         $p=Start-Process $remove -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -WindowStyle Hidden
+         Start-Sleep -Milliseconds 1700
+         Save-WindowImage uninstallDraft
+         Send-WindowKey 27
+         if(!$p.WaitForExit(30000) -or !$p.ExitCode -or $ui.HasExited -or $hostProcess.HasExited -or !(Test-Path $exe)){throw 'Draft was discarded'}
+         Send-WindowClick 724 609
+         'PASS draft cancellation preserves the UI and installation'
+       }
+       $code=Invoke-TestSetup $remove "uninstall-$case"
+       if($case -eq 'portable'){
+         if(!$code -or $hostProcess.HasExited -or !(Test-Path $key)){throw 'Portable copy was affected'}
+         Stop-LumenArcHost
+         $exe="$app\LumenArc.exe"
+         $code=Invoke-TestSetup $remove cleanup
+       }
+       if($code -or !$hostProcess.WaitForExit(3000) -or ($ui -and !$ui.HasExited) -or (Test-Path $key) -or (Test-Path $exe) -or !(Test-Path "$d/config.toml")){throw "Uninstall failed: $case ($code)"}
+       "PASS uninstall $case"
+     }
+   } finally {
+     Close-IsolatedWindow
+     Stop-LumenArcHost
+     if((Test-Path $key) -and (Test-Path $remove)){$null=Invoke-TestSetup $remove cleanup}
+   }
+   return
+ }
  if($UpdateNext){
    Start-TestWindow
    Start-Sleep -Milliseconds 650
@@ -203,12 +285,27 @@ try {
      Start-Sleep -Milliseconds 25
    }
    Save-WindowImage update
-   Send-WindowClick 640 395
+   # Window decorations change the client height. Find the primary button
+   # inside the update row, away from its label and the lower shortcut bar.
+   $bmp=[Drawing.Bitmap]::new("$d/update.png")
+   try {
+     $x=[int](610*$scale)
+     $updateY=$null
+     for($y=$bmp.Height-[int](260*$scale); $y -lt $bmp.Height-[int](165*$scale); $y++){
+       $pixel=$bmp.GetPixel($x,$y)
+       if($pixel.B -gt $pixel.R+100 -and $pixel.B -gt 150){
+         $updateY=$y/$scale+12
+         break
+       }
+     }
+     if(!$updateY){throw 'Update button not visible'}
+   } finally {$bmp.Dispose()}
+   Send-WindowClick 640 $updateY
    Save-WindowImage update-confirm
    Send-WindowKey 27
    if(Get-ChildItem $app -Force -Filter '.lumenarc-update-*'){throw 'Updating without confirmation'}
-   Send-WindowClick 640 395
-   Send-WindowClick 600 370
+   Send-WindowClick 640 $updateY
+   Send-WindowKey 13
    if(!$ui.WaitForExit(60000)){Save-WindowImage handoff-error;throw 'Update handoff timed out'}
    for($i=0;$i -lt 750 -and !(Test-Path "$d/update-result.txt");$i++){Start-Sleep -Milliseconds 100}
    Start-Sleep -Seconds 1
@@ -687,7 +784,7 @@ try {
      } else {
        Start-Sleep -Milliseconds 3100
        Send-WindowClick 719 570
-       Save-WindowImage verifyingRemoval
+       Save-WindowImage "verifyingRemoval-$case"
        $v=Invoke-LumenArcProbe Get
        if (($v.verifying_removal -join ',') -ne $op -or !$v.cfg.power.screens.'screen-out') {throw 'Premature removal'}
        if ($case -eq 'disconnect') {
@@ -1022,8 +1119,23 @@ try {
    if (!$v.cfg.manual -or $v.cfg.manual[0] -ne 31 -or $v.cfg.manual[1] -ne 121) {
        throw 'Pending permission lost the unsubmitted coordinate draft'
    }
-   Close-TestWindow
    'PASS coordinate edits alone cancel stale authorization without losing the draft'
+   # A new snapshot must refresh untouched controls, including those on hidden pages.
+   Send-WindowClick 70 176
+   $fresh=$v.cfg
+   $fresh.plans[0].mode=0
+   $fresh.manual=@(35,110)
+   $v=Invoke-LumenArcProbe @{Save=$fresh}
+   if ($v.msg -ne '已保存') {throw 'Could not prepare a new configuration'}
+   Send-WindowKey 116
+   Start-Sleep -Milliseconds 800
+   Save-WindowImage synchronizedColors
+   Send-WindowClick 835 609
+   if ((Invoke-LumenArcProbe Get).cfg.plans[0].mode -ne 0) {throw 'Clean panel replayed the previous plan'}
+   Send-WindowClick 70 410
+   Save-WindowImage synchronizedCoordinates
+   Close-TestWindow
+   'PASS changed snapshot updates clean color and coordinate controls'
    return
  }
  if ($P3) {
@@ -1157,10 +1269,10 @@ try {
    $raw=Get-Content $file -Raw
    $report=$raw|ConvertFrom-Json
    if(!$report.'host.jsonl'.Count -or !$report.'ui.jsonl'.Count -or $report.skipped_rows -ne 1 -or $raw -match 'bad-line|manual|cache|latitude|longitude'){throw 'Unsafe diagnostic export'}
-   if($report.version -ne '0.1.2' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
+   if($report.version -ne '0.1.3' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
    $summary=& "$PSScriptRoot/../report.ps1" -Path $file -Details
    if(@($summary|Where-Object Process -in 'host','ui').Count -lt 4){throw 'Incomplete offline report'}
-   'PASS mixed 0.6.1, 0.7.0 and 0.1.2 diagnostic export and offline analysis'
+   'PASS mixed 0.6.1, 0.7.0 and 0.1.3 diagnostic export and offline analysis'
    Send-WindowClick 849 372
    if((Invoke-LumenArcProbe Get).cfg.sampling){throw 'Pause sampling'}
    Save-WindowImage disabled
@@ -1180,6 +1292,32 @@ try {
    "PASS export, sample privacy, pause, clear and resume"
    Send-WindowClick 75 608
    Save-WindowImage preferences
+   $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
+   $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](920*$scale),[int](640*$scale),20)
+   Start-Sleep -Milliseconds 240
+   [IO.File]::WriteAllText("$d/previous.log","上次运行")
+   [IO.File]::AppendAllText("$d/lumenarc.log","当前运行`n")
+   for($i=0;$i -lt 16;$i++){
+     Test-LumenArcWindow
+     $null=[LumenArcWindow]::PostMessage($window,522,(-120 -shl 16),((500 -shl 16) -bor 670))
+     Start-Sleep -Milliseconds 25
+   }
+   Save-WindowImage exportLogs
+   $client=New-Object LumenArcWindow+Rect
+   $null=[LumenArcWindow]::GetClientRect($window,[ref]$client)
+   Send-WindowClick 425 ($client.height/$scale-53)
+   $logs=@(Get-ChildItem "$d/LumenArc-*.log")
+   if($logs.Count -ne 1){throw 'Missing log export'}
+   Register-LumenArcTestArtifact $logs[0].FullName
+   $content=[IO.File]::ReadAllText($logs[0].FullName)
+   if(!$content.StartsWith("上次运行`n") -or !$content.Contains("当前运行") -or $content.Contains('bad-line-private-coordinate')){throw 'Unexpected log content'}
+   'PASS runtime log export'
+   for($i=0;$i -lt 16;$i++){
+     Test-LumenArcWindow
+     $null=[LumenArcWindow]::PostMessage($window,522,(120 -shl 16),((500 -shl 16) -bor 670))
+     Start-Sleep -Milliseconds 25
+   }
+   Start-Sleep -Milliseconds 400
    Send-WindowClick 285 346
    if(!(Test-Path "$d/LumenArc-backup.toml")){throw 'Export configuration'}
    if(Select-String -Path "$d/LumenArc-backup.toml" -Quiet -Pattern 'tray_only'){throw 'Obsolete field exported'}

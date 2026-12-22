@@ -145,7 +145,9 @@ pwsh -NoProfile -File .\scripts\performance\startup.ps1 -Runs 7 -SolarReopen -Tr
 
 ## Windows 安装包
 
-在完整 Git 检出中使用 Inno Setup 7（已验证 7.1.1）和 PowerShell 7.4 或更高版本。安装包与便携包独立构建。当前为未签名版本，编译时显式关闭签名。正常安装仅面向当前用户，安装到 `%LOCALAPPDATA%\Programs\LumenArc`。请先结束屏幕试用并从托盘退出旧版。卸载保留用户配置、记录及设备备份，若需恢复硬件原值请先在应用内操作。
+在完整 Git 检出中使用 Inno Setup 7（已验证 7.1.1）和 PowerShell 7.4 或更高版本。安装包与便携包独立构建。当前为未签名版本，编译时显式关闭签名。正常安装仅面向当前用户，默认安装到 `%LOCALAPPDATA%\Programs\LumenArc`。首次安装可选择目录，覆盖升级复用已有路径。请先结束屏幕试用并从托盘退出旧版。卸载保留用户配置、记录及设备备份，若需恢复硬件原值请先在应用内操作。
+
+卸载器在 `usAppMutexCheck` 调用安装目录的 `LumenArc.exe --quit-for-uninstall`。程序核对运行路径，有窗口时沿用托盘退出确认，仅后台运行时发送退出请求。卸载器最多轮询 20 秒，再由 AppMutex 拦截仍在运行的实例。该改动需要更新卸载器，应用内更新保留原卸载器。运行 `pwsh -File scripts/tests/ui-test.ps1 -Binary ./target/debug/lumenarc.exe -Uninstall` 可用本机 `target/inno-tools/compiler/ISCC.exe` 编译隔离测试包，验证自选安装目录、原位升级、托盘、窗口、未保存草稿和便携版共存场景。
 
 ~~~powershell
 $out = Join-Path $PWD "target/installer-$([guid]::NewGuid())"

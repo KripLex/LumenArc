@@ -5,7 +5,7 @@ $file=Get-Item -LiteralPath $Exe
 $v=$file.VersionInfo
 if($v.ProductName -cne '晨昏线 · LumenArc' -or $v.FileDescription -cne $v.ProductName -or
    $v.OriginalFilename -cne 'LumenArc.exe' -or $v.InternalName -cne 'LumenArc' -or
-   $v.ProductVersion -ne '0.1.2'){throw 'Inconsistent Windows version metadata'}
+   $v.ProductVersion -ne '0.1.3'){throw 'Inconsistent Windows version metadata'}
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;

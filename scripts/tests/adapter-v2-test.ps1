@@ -88,6 +88,10 @@ try{
         Send-Op $p @{Control=@{Plan=@(1,(Get-Rule 125))}}
         Send-Op $p @{Control=@{Enable=$token}}
         $p=Wait-Device $demo {param($c,$s) $s.armed -and $c.status.polling_rate -eq 125}
+        Set-Mode off
+        $p=Wait-Device $demo {param($c) $c.status -and !$c.status.connected}
+        $v=Invoke-LumenArcProbe @{Adapter=@($p.hash,@{Control=@{Plan=@(0,(Get-Rule 500))}})}
+        if($v.msg -notlike '*连接已变化*'){throw 'Accepted a queued USB plan while offline'}
         Set-Mode sleep
         $null=Wait-Device $demo {param($c,$s) $s.readings[1].waiting}
         Set-Mode bt

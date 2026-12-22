@@ -620,7 +620,9 @@ struct Work {
     action: Action,
     epoch: u64,
 }
+type TrialGuard = Arc<std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>>;
 pub struct Worker {
+    trial_guard: TrialGuard,
     activity: Arc<()>,
     send: Option<mpsc::Sender<Work>>,
     pub scan_request: u64,
@@ -633,10 +635,13 @@ impl Worker {
         let (send, rx) = mpsc::channel::<Work>();
         let epoch = Arc::new(AtomicU64::new(0));
         let clock = epoch.clone();
+        let trial_guard = TrialGuard::default();
+        let guard = trial_guard.clone();
         let (complete, done) = mpsc::channel();
         std::thread::spawn(move || {
             let mut engine = Engine {
                 low: brightness::Registry::load(),
+                trial_guard: guard,
                 history,
                 ..Default::default()
             };
@@ -796,6 +801,7 @@ impl Worker {
             scan_request: 0,
             send: Some(send),
             epoch,
+            trial_guard,
             last: None,
         }
     }
@@ -840,6 +846,7 @@ impl Worker {
         }
         if !unchanged || matches!(action, Action::Resume | Action::Restore(..)) {
             self.epoch.fetch_add(1, Ordering::AcqRel);
+            self.trial_guard.lock().unwrap().take();
         }
         if !unchanged {
             self.last = Some(Arc::new(Input {
@@ -869,6 +876,7 @@ impl Worker {
     }
     pub fn shutdown(&mut self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.trial_guard.lock().unwrap().take();
         self.send.take();
         if self
             .done
@@ -881,6 +889,7 @@ impl Worker {
 }
 #[derive(Default)]
 struct Engine {
+    trial_guard: TrialGuard,
     low: brightness::Registry,
     observed: BTreeMap<String, u32>,
     history: History,
@@ -1757,7 +1766,7 @@ impl Engine {
                     && matches!(action, Action::TestLow(..))
                     && self.low.rejected(dev, dev.raw)
                 {
-                    match self.low.trial(dev, dev.raw, &mut false) {
+                    match self.low.trial(dev, dev.raw, &mut false, None) {
                         Ok(true) => {}
                         Ok(false) => {
                             r.warn(0, "已取消亮度验证");
@@ -1846,6 +1855,42 @@ impl Engine {
                         r.warn(g, format!("{} · 备份失败，未写入", dev.label));
                         continue;
                     }
+                    // An earlier display may have been waiting for user confirmation.
+                    if g == 0 && !restore && !manual && value != dev.raw {
+                        let Ok(actual) = reread(dev) else {
+                            r.warn(g, format!("{} · 无法核验当前亮度，已跳过", dev.label));
+                            continue;
+                        };
+                        if !current() {
+                            continue;
+                        }
+                        if actual != dev.raw {
+                            let after = dev.display_value(actual);
+                            self.observed.insert(key.clone(), after);
+                            r.changes.push(Change {
+                                at: jiff::Timestamp::now().as_second(),
+                                target: target_kind,
+                                before,
+                                after,
+                                source: Source::External,
+                                failed: false,
+                            });
+                            dev.raw = actual;
+                            if let Some(mut seen) = observation {
+                                seen.actual = actual;
+                                seen.held = true;
+                                seen.since = Some(jiff::Timestamp::now().as_second());
+                                self.history.seen.insert(key.clone(), seen);
+                            }
+                            r.held[g] = true;
+                            r.status[g].push(format!(
+                                "{} · {} · 手动保持",
+                                dev.label,
+                                dev.format(actual)
+                            ));
+                            continue;
+                        }
+                    }
                     if restore && value != dev.raw {
                         let Some(actual) = r.check_restore(dev, value, true, reread) else {
                             continue;
@@ -1877,7 +1922,25 @@ impl Engine {
                             }
                             crate::safety::Decision::Trial => {
                                 let mut started = false;
-                                let trial = self.low.trial(dev, value, &mut started);
+                                // The host can revoke an automatic trial while the child is discovering screens.
+                                let token = if !manual && !restore {
+                                    let mut guard = self.trial_guard.lock().unwrap();
+                                    if !current() {
+                                        continue;
+                                    }
+                                    let Some((handle, token)) =
+                                        r.ac.and_then(crate::safety::permit)
+                                    else {
+                                        r.warn(0, "无法授权亮度试用");
+                                        continue;
+                                    };
+                                    *guard = Some(handle);
+                                    Some(token)
+                                } else {
+                                    None
+                                };
+                                let trial = self.low.trial(dev, value, &mut started, token);
+                                self.trial_guard.lock().unwrap().take();
                                 if manual
                                     && needs_backup
                                     && !restore

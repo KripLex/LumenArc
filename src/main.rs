@@ -297,8 +297,9 @@ fn main() {
         .is_some_and(|v| v == "--brightness-worker")
     {
         std::process::exit(match power::brightness_worker() {
-            Ok(true) => 0,
-            Ok(false) => 1,
+            Ok(Some(true)) => 0,
+            Ok(Some(false)) => 1,
+            Ok(None) => 3,
             Err(_) => 2,
         })
     }
@@ -323,6 +324,10 @@ fn main() {
     }
     let arg = std::env::args().nth(1);
     let mode = arg.as_deref();
+    if mode == Some("--quit-for-uninstall") {
+        // Never initialize the profile or start a new host from the uninstaller.
+        std::process::exit(i32::from(shell::request_uninstall_exit().is_err()));
+    }
     if mode == Some("--update-worker") {
         std::process::exit(i32::from(updates::install::worker().is_err()))
     }

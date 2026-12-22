@@ -6,10 +6,66 @@ use crate::{core::*, ipc::*, native::*, *};
 use anyhow::{Result, ensure};
 use jiff::{Timestamp, ZonedDateTime};
 use std::{fs, io::Write, sync::mpsc::*, time::Duration};
+const LOG_LIMIT: u64 = 512 * 1024;
+const CURRENT_LOG: &str = "lumenarc.log";
+const PREVIOUS_LOG: &str = "previous.log";
+
+pub(crate) fn runtime_logs(folder: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+
+    let mut bytes = Vec::new();
+    for name in [PREVIOUS_LOG, CURRENT_LOG] {
+        let file = match fs::File::open(folder.join(name)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e.into()),
+        };
+        // Allow a final line beyond the rotation threshold, but bound memory
+        // if rotation failed or the file was replaced.
+        let limit = LOG_LIMIT * 2;
+        ensure!(file.metadata()?.is_file());
+        let count = file.take(limit + 1).read_to_end(&mut bytes)?;
+        ensure!(count as u64 <= limit);
+        if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+    }
+    ensure!(!bytes.is_empty());
+    Ok(bytes)
+}
+
+#[test]
+fn log_export_handles_missing_rotated_and_oversized_files() {
+    let folder = std::env::temp_dir().join(format!(
+        "lumenarc-logs-{}-{}",
+        std::process::id(),
+        Timestamp::now().as_nanosecond()
+    ));
+    fs::create_dir(&folder).unwrap();
+    let current = folder.join(CURRENT_LOG);
+    let previous = folder.join(PREVIOUS_LOG);
+    assert!(runtime_logs(&folder).is_err());
+    fs::write(&current, b"new\n").unwrap();
+    assert_eq!(runtime_logs(&folder).unwrap(), b"new\n");
+    fs::write(&previous, b"old").unwrap();
+    assert_eq!(runtime_logs(&folder).unwrap(), b"old\nnew\n");
+    assert!(crate::diagnostics::export(&current, b"overwrite").is_err());
+    assert_eq!(fs::read(&current).unwrap(), b"new\n");
+    fs::remove_file(&current).unwrap();
+    assert_eq!(runtime_logs(&folder).unwrap(), b"old\n");
+    fs::File::create(&previous)
+        .unwrap()
+        .set_len(LOG_LIMIT * 2 + 1)
+        .unwrap();
+    assert!(runtime_logs(&folder).is_err());
+    fs::remove_file(previous).unwrap();
+    fs::remove_dir(folder).unwrap();
+}
+
 pub fn log(m: &str) {
-    let p = dir().join("lumenarc.log");
-    if p.metadata().is_ok_and(|v| v.len() > 512 * 1024) {
-        let _ = fs::rename(&p, dir().join("previous.log"));
+    let p = dir().join(CURRENT_LOG);
+    if p.metadata().is_ok_and(|v| v.len() > LOG_LIMIT) {
+        let _ = fs::rename(&p, dir().join(PREVIOUS_LOG));
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
         let line = format!(
@@ -241,6 +297,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     }
     // Distinguish a restarted host even when both have only published one view.
     let mut revision = (i64::from(std::process::id()) << 32) as isize;
+    let mut config_revision = revision as u64;
     let mut last_signals = None;
     let mut transparency = shell::transparency_enabled();
     let mut zone = None;
@@ -280,7 +337,10 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             _ => break,
         };
         if sandbox()
-            && matches!(cmd, Cmd::Save(_) | Cmd::Import(_) | Cmd::Quit)
+            && matches!(
+                cmd,
+                Cmd::Save(_) | Cmd::SaveChecked(..) | Cmd::Import(_) | Cmd::Quit
+            )
             && dir().join("mock-slow-command").exists()
         {
             std::thread::sleep(Duration::from_millis(2400));
@@ -328,6 +388,15 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         ) {
             msg.clear()
         }
+        let cmd = match cmd {
+            Cmd::SaveChecked(_, _, base) if base != config_revision => {
+                msg = "配置已变化，请核对草稿后重新保存".into();
+                Cmd::Get
+            }
+            Cmd::SaveChecked(c, Some(generation), _) => Cmd::SaveScreens(c, generation),
+            Cmd::SaveChecked(c, None, _) => Cmd::Save(c),
+            other => other,
+        };
         let update_request = matches!(cmd, Cmd::UpdateExit(_));
         let cmd = if let Cmd::UpdateExit(ref path) = cmd {
             use crate::updates::install;
@@ -618,6 +687,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                     if read_only || config(&updated, plan_revisions, &versions).is_err() {
                         msg = "停用失败，未执行恢复".into();
                     } else {
+                        config_revision = config_revision.wrapping_add(1);
                         cfg = updated;
                         screen_versions = versions;
                         if power::begin_restore(g, expected.is_some()).is_ok() {
@@ -696,6 +766,9 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                         } else {
                             "性能采样已暂停"
                         });
+                    }
+                    if cfg != c {
+                        config_revision = config_revision.wrapping_add(1);
                     }
                     cfg = c;
                     Ok(())
@@ -1175,6 +1248,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 });
             }
             let _ = r.result.send(View {
+                config_revision,
                 updates: updates.clone(),
                 safety,
                 display: display.view.clone(),

@@ -30,7 +30,7 @@ function Get-ReportWhen([scriptblock]$Condition) {
     }
     throw "Power report timeout $Condition"
 }
-foreach ($scenario in 'low-control','low-io','cancel','supply','fresh','multi','scan-busy','retry-low','refresh-io','journal','resume') {
+foreach ($scenario in 'low-control','low-io','cancel','supply','fresh','multi','scan-busy','retry-low','refresh-io','journal','resume','trial-pause','trial-edit','trial-revert','rate-hold','stale-config') {
     . "$root/scripts/common/test-host.ps1" -Suite events
     $exe = $exePath
     $d = (New-Item -ItemType Directory -Path "$runRoot/$scenario").FullName
@@ -62,6 +62,54 @@ foreach ($scenario in 'low-control','low-io','cancel','supply','fresh','multi','
                 }
                 if ($scenario -eq 'low-io' -and !$v.power.faults[0]) {throw 'Verification failure not reported'}
                 Test-ReviewExpectation $scenario ($levels -eq '70,70') "brightness=$levels expected=70,70 consent=false status=$($v.power.status[0] -join ' / ')"
+            }
+            'stale-config' {
+                $old=$v.cfg
+                $base=$v.config_revision
+                $old.appearance=1
+                $v=Invoke-LumenArcProbe @{Save=$old}
+                $old.appearance=2
+                $v=Invoke-LumenArcProbe @{SaveChecked=@($old,$null,$base)}
+                Test-ReviewExpectation $scenario ($v.cfg.appearance -eq 1 -and $v.msg -like '配置已变化*') $v.msg
+            }
+            {$_ -like 'trial-*'} {
+                $null=Invoke-LumenArcProbe @{Safety=@{seconds=10;confirm_low=$true;verified_only=$false}}
+                Write-Fixture mock-verify-delay-ms 1600
+                if($scenario -ne 'trial-revert'){Write-Fixture mock-brightness-keep 1}
+                $cfg=$v.cfg
+                $cfg.power.enabled[0]=$true
+                $cfg.power.unified=$false
+                $cfg.power.screens=@{'screen-in'=@(5,5,5,5);'screen-out'=@(50,50,50,50)}
+                $null=Invoke-LumenArcProbe @{Save=$cfg}
+                $null=Get-ReportWhen {param($r) Test-Path -LiteralPath "$d/mock-verifying"}
+                if($scenario -eq 'trial-pause'){
+                    $v=Invoke-LumenArcProbe Pause
+                    if(!$v.state.paused -or (Test-Path "$d/mock-screen-in")){throw 'Pause missed trial preflight'}
+                }else{Write-Fixture mock-screen-out 33}
+                $v=Get-ReportWhen {param($r) $r.power.originals[0].Count -eq 2}
+                if($scenario -eq 'trial-pause'){
+                    Test-ReviewExpectation $scenario (!(Test-Path "$d/mock-screen-in") -and !(Test-Path "$d/mock-screen-out")) 'no device writes'
+                }else{
+                    Test-ReviewExpectation $scenario ($v.power.held[0] -and $v.power.brightness[1] -eq 33) 'second screen manual'
+                    Stop-LumenArcHost
+                    Start-LumenArcHost
+                    $null=Get-ReportWhen {param($r) $r.power.held[0] -and $r.power.brightness[1] -eq 33}
+                }
+            }
+            'rate-hold' {
+                $null=Get-DisplayResult Scan
+                Write-Fixture mock-refresh-keep 1
+                $rule=@{plan=@{mode=3;times=@(420,1140);offsets=@(0,0)};rates=@(@(120000,120000),@(120000,120000))}
+                $null=Get-DisplayResult @{Save=@('mock-0',$rule)}
+                $v=Get-DisplayResult @{Apply=@('mock-0',120000,60000)}
+                if(!$v.display.monitors[0].held){throw 'Missing manual hold'}
+                Write-Fixture mock-0 120000
+                $v=Get-DisplayResult Scan
+                if($v.display.status -like '*60 Hz*'){throw 'Stale rate banner'}
+                Stop-LumenArcHost
+                Start-LumenArcHost
+                $v=Get-ReportWhen {param($r) !$r.display.busy -and $r.display.monitors.Count -eq 2}
+                Test-ReviewExpectation $scenario ($v.display.monitors[0].mhz -eq 120000) 'external rate survives restart'
             }
             'scan-busy' {
                 $null=Get-DisplayResult Scan

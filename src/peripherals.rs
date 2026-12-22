@@ -429,7 +429,7 @@ impl Scheduler {
                 profile.enabled = false;
                 "已停用此模式的计划"
             }
-            Change::Plan(s, rule) if s == slot && valid(rule) => {
+            Change::Plan(s, rule) if d.can_save_slot(i, s) && valid(rule) => {
                 profile.rule = rule;
                 profile.enabled &= rule.plan.mode != 0;
                 if profile.enabled {

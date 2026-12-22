@@ -399,9 +399,9 @@ impl Panel {
                         && (cfg.power.screens != self.v.cfg.power.screens
                             || cfg.power.enabled[0] && !cfg.power.unified)
                     {
-                        Cmd::SaveScreens(cfg, self.v.power.discovery)
+                        Cmd::SaveChecked(cfg, Some(self.v.power.discovery), self.v.config_revision)
                     } else {
-                        Cmd::Save(cfg)
+                        Cmd::SaveChecked(cfg, None, self.v.config_revision)
                     };
                     let removed = self
                         .v
@@ -549,7 +549,7 @@ impl Panel {
         };
         let mut colors = metrics();
         for (i, name) in ["应用", "Windows"].iter().enumerate() {
-            let unknown = v.errors[i].as_ref().is_some_and(|s| s.contains("读取失败"));
+            let unknown = v.color_reading(i).is_none();
             let value = if unknown {
                 "未知"
             } else if v.actual[i] {
@@ -1883,16 +1883,16 @@ impl Panel {
             || (self.draft.power.plans[self.energy.tab].mode == 1
                 && self.draft.power.plans[self.energy.tab].times[0]
                     == self.draft.power.plans[self.energy.tab].times[1]);
-        let dirty = self.power_dirty(self.energy.tab, cx)
-            || (self.energy.tab == 0
-                && self.draft.power.enabled[0]
-                && !self.draft.power.unified
-                && self
-                    .v
-                    .power
-                    .screens
-                    .iter()
-                    .any(|(id, _)| !self.draft.power.screens.contains_key(id)));
+        let dirty = self.power_dirty(self.energy.tab, cx);
+        let enroll = self.energy.tab == 0
+            && self.draft.power.enabled[0]
+            && !self.draft.power.unified
+            && self
+                .v
+                .power
+                .screens
+                .iter()
+                .any(|(id, _)| !self.draft.power.screens.contains_key(id));
         let msg_error = !message.is_empty() && is_error_message(message);
         let msg_warn = !message.is_empty() && !msg_error && is_warning_message(message);
         let dot_color = if invalid_tab || msg_error {
@@ -1904,6 +1904,8 @@ impl Panel {
         };
         let status_text = if invalid_tab {
             "请修正本页中的无效数值"
+        } else if enroll && !dirty && !msg_error && !msg_warn {
+            "新屏幕可加入计划"
         } else if !message.is_empty() {
             message
         } else if dirty {
@@ -1925,7 +1927,7 @@ impl Panel {
                 dot_color,
                 text: status_text,
                 text_tone,
-                show_kbd: !invalid_tab && dirty,
+                show_kbd: !invalid_tab && (dirty || enroll),
             },
             row()
                 .gap(px(8.))
@@ -1934,7 +1936,7 @@ impl Panel {
                     self.primary_btn(
                         "保存本页",
                         Action::Power(Edit::Save),
-                        !dirty || invalid_tab,
+                        !(dirty || enroll) || invalid_tab,
                         cx,
                     )
                     .when(invalid_tab, |b| b.cursor_not_allowed()),

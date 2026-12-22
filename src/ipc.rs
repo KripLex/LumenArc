@@ -58,6 +58,7 @@ pub enum Cmd {
     RepairStartup,
     Paint(usize, bool),
     Save(Config),
+    SaveChecked(Config, Option<u64>, u64),
     SaveScreens(Config, u64),
     Import(Config),
     Retry(usize),
@@ -104,6 +105,8 @@ impl std::error::Error for Unconfirmed {}
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct View {
+    #[serde(default)]
+    pub config_revision: u64,
     #[serde(default)]
     pub updates: crate::updates::Updates,
     #[serde(default)]
@@ -154,6 +157,13 @@ pub struct View {
     pub startup: bool,
 }
 impl View {
+    pub fn color_reading(&self, i: usize) -> Option<bool> {
+        (self.started != 0
+            && !self.errors[i]
+                .as_ref()
+                .is_some_and(|s| s.contains("读取失败")))
+        .then_some(self.actual[i])
+    }
     pub fn verifying_save(&self) -> bool {
         self.verifying_removal.is_some() || self.verifying_rate.is_some()
     }

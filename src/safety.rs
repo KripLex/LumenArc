@@ -64,14 +64,62 @@ pub fn short_timeout(seconds: u32) -> bool {
 }
 
 pub use crate::peripherals::protocol::{M6, MX, verified_rates};
+// The scheduler holds the only handle until cancellation or completion.
+// Opening the named event is the final authorization point in the child.
+pub(crate) fn permit(ac: bool) -> Option<(std::os::windows::io::OwnedHandle, (String, bool))> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateEventW,
+    };
+    static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = format!(
+        "Local\\LumenArc.Display.{}.{}",
+        std::process::id(),
+        ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let wide = crate::wide(&name);
+    unsafe {
+        let h = CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let handle = std::os::windows::io::OwnedHandle::from_raw_handle(h);
+        (!existing).then_some((handle, (name, ac)))
+    }
+}
+pub(crate) fn authorized(
+    token: Option<&(String, bool)>,
+    supply: impl FnOnce() -> Option<bool>,
+) -> bool {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE},
+    };
+    let Some((name, ac)) = token else {
+        return true;
+    };
+    if supply() != Some(*ac) {
+        return false;
+    }
+    unsafe {
+        let h = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, crate::wide(name).as_ptr());
+        if h.is_null() {
+            return false;
+        }
+        CloseHandle(h);
+        true
+    }
+}
 pub fn launch(worker: &str, req: &impl Serialize) -> anyhow::Result<bool> {
-    launch_tracked(worker, req, &mut false)
+    Ok(launch_tracked(worker, req, &mut false)?.unwrap_or(false))
 }
 pub fn launch_tracked(
     worker: &str,
     req: &impl Serialize,
     started: &mut bool,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<bool>> {
     use std::process::{Command, Stdio};
     let mut child = Command::new(std::env::current_exe()?)
         .arg(worker)
@@ -80,8 +128,9 @@ pub fn launch_tracked(
     *started = true;
     serde_json::to_writer(child.stdin.take().unwrap(), req)?;
     match child.wait()?.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
+        Some(0) => Ok(Some(true)),
+        Some(1) => Ok(Some(false)),
+        Some(3) if worker == "--brightness-worker" => Ok(None),
         _ => anyhow::bail!("参数试用进程未确认结果"),
     }
 }

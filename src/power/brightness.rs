@@ -113,18 +113,33 @@ impl Registry {
             .get(&d.id)
             .is_some_and(|p| p.matches(d) && p.rejected.contains(&value))
     }
-    pub fn trial(&mut self, d: &Device, value: u32, started: &mut bool) -> Result<bool> {
+    pub fn trial(
+        &mut self,
+        d: &Device,
+        value: u32,
+        started: &mut bool,
+        permit: Option<(String, bool)>,
+    ) -> Result<bool> {
         let p = self.levels(d).context("验证记录不可写")?;
         p.rejected.insert(value);
         ensure!(self.save());
         let request = Trial {
+            permit,
             id: d.id.clone(),
             from: d.raw,
             to: value,
             range: [d.min, d.max],
             steps: d.levels.clone(),
         };
-        let keep = safety::launch_tracked("--brightness-worker", &request, started)?;
+        let Some(keep) = safety::launch_tracked("--brightness-worker", &request, started)? else {
+            // Revocation before the first write is not a rejected trial.
+            self.levels(d)
+                .context("验证记录不可写")?
+                .rejected
+                .remove(&value);
+            ensure!(self.save());
+            return Ok(false);
+        };
         let actual = hardware::reread(d)?;
         ensure!(actual == if keep { value } else { d.raw });
         if keep {
@@ -138,6 +153,7 @@ impl Registry {
 }
 #[derive(Serialize, Deserialize)]
 struct Trial {
+    permit: Option<(String, bool)>,
     id: String,
     from: u32,
     to: u32,
@@ -145,7 +161,7 @@ struct Trial {
     steps: Vec<u32>,
 }
 
-pub(crate) fn worker() -> Result<bool> {
+pub(crate) fn worker() -> Result<Option<bool>> {
     use std::io::Read;
     let trial: Trial = serde_json::from_reader(std::io::stdin().take(16384))?;
     ensure!(crate::single("BrightnessWorker"));
@@ -168,7 +184,10 @@ pub(crate) fn worker() -> Result<bool> {
             safety::confirm("验证当前亮度（不更改）", d.format(from), d.format(to))
         };
         ensure!(hardware::reread(d)? == from);
-        return Ok(confirmed);
+        return Ok(Some(confirmed));
+    }
+    if !safety::authorized(trial.permit.as_ref(), hardware::supply) {
+        return Ok(None);
     }
     let applied = matches!(hardware::write(d,to),Ok(v) if v==to)
         && matches!(hardware::reread(d),Ok(v) if v==to);
@@ -179,7 +198,7 @@ pub(crate) fn worker() -> Result<bool> {
             safety::confirm("屏幕亮度", d.format(from), d.format(to))
         };
         if keep && matches!(hardware::reread(d),Ok(v) if v==to) {
-            return Ok(true);
+            return Ok(Some(true));
         }
     }
     // Preserve a later manual adjustment when we can identify one.
@@ -191,5 +210,5 @@ pub(crate) fn worker() -> Result<bool> {
         }
     }
     ensure!(applied);
-    Ok(false)
+    Ok(Some(false))
 }

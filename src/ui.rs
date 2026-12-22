@@ -288,6 +288,7 @@ struct Pending {
     edits: Edits,
 }
 struct Panel {
+    loading: bool,
     poll_task: Option<Task<()>>,
     save_queue: std::collections::VecDeque<Cmd>,
     peripheral_keys: Vec<String>,
@@ -301,6 +302,7 @@ struct Panel {
     energy: power_page::Editor,
     v: View,
     draft: Config,
+    reset_plan_fields: [bool; 2],
     page: Page,
     journal: crate::activity::Journal,
     history_limit: usize,
@@ -643,7 +645,9 @@ fn action_icon(a: &Action, safety_details: bool, p: Palette) -> Option<(char, Op
         ) => Some(('\u{e72c}', None)),
         Action::Send(Cmd::Clear) => Some(('\u{e74d}', None)),
         Action::Erase => Some(('\u{e74d}', Some(p.danger))),
-        Action::Transfer(Transfer::Export | Transfer::Report) => Some(('\u{ede1}', None)),
+        Action::Transfer(Transfer::Export | Transfer::Report | Transfer::Logs) => {
+            Some(('\u{ede1}', None))
+        }
         Action::Transfer(Transfer::Import) => Some(('\u{e8b5}', None)),
         _ => None,
     }
@@ -739,6 +743,26 @@ impl Panel {
         // A restore can complete after an IPC timeout or while this panel
         // is disconnected. Refresh clean sections without losing other drafts.
         if self.v.started != 0 {
+            // Compare with the previous baseline before installing the new snapshot.
+            for i in 0..2 {
+                let old = self.v.cfg.plans[i];
+                if old != cfg.plans[i]
+                    && self.draft.plans[i] == old
+                    && (old.mode != 2
+                        || self.editors.as_ref().is_none_or(|e| e.valid_offsets(i, cx)))
+                {
+                    self.draft.plans[i] = cfg.plans[i];
+                    self.reset_plan_fields[i] = true;
+                }
+            }
+            if cfg.manual != self.v.cfg.manual
+                && self
+                    .coords
+                    .as_ref()
+                    .is_some_and(|c| !c.dirty(self.v.cfg.manual, cx))
+            {
+                self.coords = None;
+            }
             for group in 0..3 {
                 if cfg.power.changed(&self.v.cfg.power, group) && !self.power_dirty(group, cx) {
                     self.draft.power.copy_group(&cfg.power, group);
@@ -990,6 +1014,10 @@ impl Panel {
             return;
         }
         let effect = SaveEffect::for_command(&c, self.page);
+        let c = match c {
+            Cmd::Save(cfg) => Cmd::SaveChecked(cfg, None, self.v.config_revision),
+            other => other,
+        };
         let submitted_device = match &c {
             Cmd::Adapter(
                 hash,
@@ -1014,7 +1042,8 @@ impl Panel {
                     | Cmd::Peripheral(..)
                     | Cmd::ReviewSafety
             )
-            || self.page.group().is_some() && matches!(c, Cmd::Save(_) | Cmd::SaveScreens(..));
+            || self.page.group().is_some()
+                && matches!(c, Cmd::SaveChecked(..) | Cmd::SaveScreens(..));
         let reconnect = matches!(c, Cmd::Check);
         self.begin_exclusive();
         cx.spawn(async move |this, cx| {
@@ -1168,7 +1197,7 @@ impl Panel {
                     | Action::AdapterFolder
                     | Action::AdapterGuide
                     | Action::Logs
-                    | Action::Transfer(Transfer::Report)
+                    | Action::Transfer(Transfer::Report | Transfer::Logs)
             )
         {
             self.note = "请先重新连接后台".into();
@@ -1692,7 +1721,10 @@ impl Panel {
         match page {
             Page::Settings if v.updates.available().is_some() => NavBadge::Update,
             Page::Colors => {
-                if v.errors.iter().any(Option::is_some) || v.conflict.contains(&true) {
+                if v.errors.iter().any(Option::is_some)
+                    || v.conflict.contains(&true)
+                    || (v.cfg.pos(&v.state).is_none() && v.cfg.plans.iter().any(|p| p.mode == 2))
+                {
                     NavBadge::Alert
                 } else if v.state.holds.iter().any(Option::is_some) {
                     NavBadge::Hold
@@ -2248,6 +2280,15 @@ impl Panel {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.id_counts.borrow_mut().clear();
+        for (i, reset) in std::mem::take(&mut self.reset_plan_fields)
+            .into_iter()
+            .enumerate()
+        {
+            if reset && let Some(e) = &self.editors {
+                e.reset_fixed(i, &self.draft.plans[i], window, cx);
+                e.reset_offsets(i, &self.draft.plans[i], window, cx);
+            }
+        }
         self.compact = window.viewport_size().width < px(850.);
         if self.page == Page::Colors && self.editors.is_none() {
             self.editors = Some(Box::new(Editors::new(&self.draft, window, cx)));
@@ -2578,7 +2619,9 @@ impl Render for Panel {
             )
             .child(sidebar_links.vertical_scrollbar(&self.nav_scroll))
             .child(nav_footer);
-        let (state, tone) = if !self.connected {
+        let (state, tone) = if self.loading && !self.connected {
+            ("正在读取…", StatusTone::Warn)
+        } else if !self.connected {
             ("后台未连接", StatusTone::Error)
         } else if v.power.pending.contains(&true) {
             ("原始设置待恢复", StatusTone::Warn)
@@ -2626,7 +2669,7 @@ impl Render for Panel {
                     )
                     .child(header_status),
             );
-        if !self.connected {
+        if !self.connected && !self.loading {
             body = body.child(
                 p.card()
                     .border_color(rgba((p.danger << 8) | if p.is_dark { 0x44 } else { 0x35 }))
@@ -2857,7 +2900,10 @@ impl Render for Panel {
                             row()
                                 .gap(px(8.))
                                 .child(p.heading_tinted(icon, name, p.accent_soft, p.accent))
-                                .child(p.theme_pill(v.actual[i], "当前 "))
+                                .child(v.color_reading(i).map_or_else(
+                                    || p.muted_badge("当前 未知"),
+                                    |b| p.theme_pill(b, "当前 "),
+                                ))
                                 .when(card_dirty, |r| {
                                     r.child(p.badge(p.amber_soft, p.amber, "已修改"))
                                 }),
@@ -2962,19 +3008,19 @@ impl Render for Panel {
                     card = card.child(panel_box);
                 }
                 {
-                    let actual = v.actual[i];
+                    let actual = v.color_reading(i);
                     let picker = p
                         .group()
                         .child(self.segment_btn(
                             "浅色",
                             Action::Send(Cmd::Paint(i, true)),
-                            actual,
+                            actual == Some(true),
                             cx,
                         ))
                         .child(self.segment_btn(
                             "深色",
                             Action::Send(Cmd::Paint(i, false)),
-                            !actual,
+                            actual == Some(false),
                             cx,
                         ));
                     let mut controls = row().gap(px(8.)).child(picker);
@@ -2994,8 +3040,8 @@ impl Render for Panel {
                 body = body.child(card)
             }
             {
-                let all_light = v.actual == [true, true];
-                let all_dark = v.actual == [false, false];
+                let all_light = (0..2).all(|i| v.color_reading(i) == Some(true));
+                let all_dark = (0..2).all(|i| v.color_reading(i) == Some(false));
                 let paint = row()
                     .gap(px(8.))
                     .child(
@@ -3035,7 +3081,8 @@ impl Render for Panel {
                 let plan = self.draft.power.plans[self.energy.tab()];
                 let solar_preview =
                     (plan.mode == 2 && pos.is_some()).then(|| self.previews.get(&now, plan, pos));
-                power_solar_clash = solar_preview.as_ref().is_some_and(|s| s.clash);
+                power_solar_clash = self.draft.power.enabled[self.energy.tab()]
+                    && solar_preview.as_ref().is_some_and(|s| s.clash);
                 body = self.power_page(body, solar_preview, p, cx);
             }
         } else if self.page == Page::Location {
@@ -3307,7 +3354,9 @@ impl Render for Panel {
                 )));
             let actions = row()
                 .gap(px(8.))
+                .flex_wrap()
                 .child(self.btn("打开日志目录", Action::Logs, cx))
+                .child(self.btn("导出日志", Action::Transfer(Transfer::Logs), cx))
                 .child(self.danger_btn("退出晨昏线", Action::Send(Cmd::Quit), cx));
             let shortcuts = row()
                 .flex_wrap()
@@ -3729,10 +3778,18 @@ pub fn run() {
         .with_assets(gpui_kit_assets::Assets)
         .run(move |cx| {
             editors::init_kit(cx);
-            let mut v = initial.join().ok().and_then(Result::ok).unwrap_or_default();
+            let pending_initial = !initial.is_finished();
+            let (mut v, initial) = if pending_initial {
+                (View::default(), Some(initial))
+            } else {
+                (
+                    initial.join().ok().and_then(Result::ok).unwrap_or_default(),
+                    None,
+                )
+            };
             let connected = v.started != 0;
             if !connected {
-                if !updating {
+                if !updating && !pending_initial {
                     crate::background::log("设置界面无法连接后台");
                 }
                 v.cfg.sampling = false;
@@ -3867,9 +3924,11 @@ pub fn run() {
                         let initial_nav = Page::ORDER.iter().position(|p| *p == page).unwrap_or(0);
                         w.focus(&nav_focus[initial_nav], cx);
                         let mut panel = Panel {
+                            loading: false,
                             poll_task: None,
                             save_queue: Default::default(),
                             draft: v.cfg.clone(),
+                            reset_plan_fields: [false; 2],
                             editors: None,
                             coords: None,
                             previews: Default::default(),
@@ -3917,6 +3976,38 @@ pub fn run() {
                             backdrop,
                             compact: false,
                         };
+                        if let Some(initial) = initial.filter(|_| !updating) {
+                            panel.loading = true;
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move { initial.join().ok().and_then(Result::ok) })
+                                    .await;
+                                let _ = this.update(cx, |s, cx| {
+                                    s.loading = false;
+                                    if s.revision == 0
+                                        && !s.connected
+                                        && !s.busy
+                                        && s.scanning.is_none()
+                                        && let Some(v) = result
+                                    {
+                                        s.initialize_draft(&v, cx);
+                                        s.follow_tray(&v);
+                                        s.connected = true;
+                                        s.v = v;
+                                        if s.v.cfg.sampling {
+                                            s.samples.start(
+                                                "ui",
+                                                jiff::Timestamp::now().as_second(),
+                                                SampleEvent::UiOpen,
+                                            );
+                                        }
+                                    }
+                                    cx.notify()
+                                });
+                            })
+                            .detach();
+                        }
                         panel.watch_host(cx, false, first_revision);
                         panel
                     });

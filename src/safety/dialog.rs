@@ -768,15 +768,19 @@ fn pump_until(deadline: Instant, timer: usize) -> bool {
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
-            } else if MsgWaitForMultipleObjectsEx(
-                0,
-                null(),
-                left.as_millis().max(1) as u32,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            ) != WAIT_OBJECT_0
-            {
-                return false;
+            } else {
+                // Windows can signal a timeout before the monotonic deadline.
+                // Recheck the clock on timeout, but fail closed on wait errors.
+                match MsgWaitForMultipleObjectsEx(
+                    0,
+                    null(),
+                    left.as_millis().max(1) as u32,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                ) {
+                    WAIT_OBJECT_0 | WAIT_TIMEOUT => continue,
+                    _ => return false,
+                }
             }
         }
     }

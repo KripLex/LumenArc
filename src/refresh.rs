@@ -58,54 +58,13 @@ struct Request {
     #[serde(default)]
     permit: Option<(String, bool)>,
 }
-// The scheduler holds the only handle until cancellation or completion.
-// Opening the named event is the final authorization point in the child.
-fn permit(ac: bool) -> Option<(std::os::windows::io::OwnedHandle, (String, bool))> {
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError},
-        System::Threading::CreateEventW,
-    };
-    static ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = format!(
-        "Local\\LumenArc.Rate.{}.{}",
-        std::process::id(),
-        ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
-    let wide = crate::wide(&name);
-    unsafe {
-        let h = CreateEventW(std::ptr::null(), 1, 0, wide.as_ptr());
-        if h.is_null() {
-            return None;
-        }
-        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
-        let handle = std::os::windows::io::OwnedHandle::from_raw_handle(h);
-        (!existing).then_some((handle, (name, ac)))
-    }
-}
+use crate::safety::{authorized, permit};
 impl Request {
     fn authorized(&self) -> bool {
         self.authorized_for(crate::power::supply)
     }
     fn authorized_for(&self, supply: impl FnOnce() -> Option<bool>) -> bool {
-        use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE},
-        };
-        let Some((name, ac)) = &self.permit else {
-            return true;
-        };
-        if supply() != Some(*ac) {
-            return false;
-        }
-        unsafe {
-            let h = OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, 0, crate::wide(name).as_ptr());
-            if h.is_null() {
-                return false;
-            }
-            CloseHandle(h);
-            true
-        }
+        authorized(self.permit.as_ref(), supply)
     }
 }
 pub fn worker() -> anyhow::Result<bool> {
@@ -678,15 +637,30 @@ impl Manager {
                         enrolled |= m.register_current(&mut self.profiles);
                     }
                 }
-                if enrolled {
-                    self.persist();
-                }
+                let mut external_hold_changed = false;
                 for (i, m) in screens.iter().enumerate() {
                     if let Some(old) = self.view.monitors.iter().find(|o| o.key == m.key)
                         && old.mhz != m.mhz
                     {
                         record(history, i, old.mhz, m.mhz, Source::External, false);
+                        if self.view.status.starts_with("已切换至") {
+                            self.view.status.clear();
+                        }
+                        // Do not replay a superseded manual rate on the next host start.
+                        if !self.read_only
+                            && m.reason.is_empty()
+                            && m.options.contains(&m.mhz)
+                            && let Some(profile) = self.profiles.get_mut(&m.key)
+                            && let Some(hold) = &mut profile.hold
+                            && hold.2 != m.mhz
+                        {
+                            hold.2 = m.mhz;
+                            external_hold_changed = true;
+                        }
                     }
+                }
+                if enrolled || external_hold_changed {
+                    self.persist();
                 }
                 self.last
                     .retain(|k, _| screens.iter().any(|m| m.key == *k && m.reason.is_empty()));

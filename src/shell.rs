@@ -18,10 +18,64 @@ pub(crate) unsafe fn settings_window() -> Option<HWND> {
     (pid != 0 && GetPropW(ui, UI_OWNER) as usize == pid as usize).then_some(ui)
 }
 
+// Installed and portable copies share the same mutexes and pipe. Only ask
+// windows owned by this installation to close, even if their titles match.
+fn same_program(window: HWND) -> anyhow::Result<()> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{FromRawHandle, OwnedHandle},
+    };
+    let mut pid = 0;
+    let mut path = vec![0u16; 32768];
+    let mut len = path.len() as u32;
+    unsafe {
+        GetWindowThreadProcessId(window, &mut pid);
+        anyhow::ensure!(pid != 0);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        anyhow::ensure!(!process.is_null());
+        let _process = OwnedHandle::from_raw_handle(process);
+        anyhow::ensure!(QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0);
+    }
+    let owner = std::ffi::OsString::from_wide(&path[..len as usize]);
+    anyhow::ensure!(
+        std::fs::canonicalize(owner)? == std::fs::canonicalize(std::env::current_exe()?)?
+    );
+    Ok(())
+}
+
+pub fn request_uninstall_exit() -> anyhow::Result<()> {
+    use crate::updates::install::active;
+    anyhow::ensure!(!active("Updater"));
+    let host = unsafe { FindWindowW(host_class().as_ptr(), null()) };
+    if !host.is_null() {
+        same_program(host)?;
+    } else {
+        anyhow::ensure!(!active("Host"));
+    }
+    if let Some(ui) = unsafe { settings_window() } {
+        same_program(ui)?;
+        // The panel owns draft confirmation. Never bypass a refusal by
+        // sending a second Quit to the host.
+        if host.is_null() {
+            anyhow::ensure!(unsafe { PostMessageW(ui, WM_CLOSE, 0, 0) } != 0);
+        } else {
+            anyhow::ensure!(unsafe { request_window_exit(ui) });
+        }
+    } else if !host.is_null() {
+        anyhow::ensure!(!active("UI"));
+        call(Cmd::Quit)?;
+    }
+    Ok(())
+}
+
 pub unsafe fn ask_ui_to_quit() -> bool {
     let Some(ui) = settings_window() else {
         return false;
     };
+    request_window_exit(ui)
+}
+
+unsafe fn request_window_exit(ui: HWND) -> bool {
     if IsIconic(ui) != 0 {
         ShowWindowAsync(ui, SW_RESTORE);
     }
