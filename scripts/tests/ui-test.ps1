@@ -1157,10 +1157,10 @@ try {
    $raw=Get-Content $file -Raw
    $report=$raw|ConvertFrom-Json
    if(!$report.'host.jsonl'.Count -or !$report.'ui.jsonl'.Count -or $report.skipped_rows -ne 1 -or $raw -match 'bad-line|manual|cache|latitude|longitude'){throw 'Unsafe diagnostic export'}
-   if($report.version -ne '0.1.0' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
+   if($report.version -ne '0.1.1' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
    $summary=& "$PSScriptRoot/../report.ps1" -Path $file -Details
    if(@($summary|Where-Object Process -in 'host','ui').Count -lt 4){throw 'Incomplete offline report'}
-   'PASS mixed 0.6.1, 0.7.0 and 0.1.0 diagnostic export and offline analysis'
+   'PASS mixed 0.6.1, 0.7.0 and 0.1.1 diagnostic export and offline analysis'
    Send-WindowClick 849 372
    if((Invoke-LumenArcProbe Get).cfg.sampling){throw 'Pause sampling'}
    Save-WindowImage disabled
