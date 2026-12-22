@@ -1,6 +1,6 @@
 # 晨昏线 · 开发与测试
 
-[返回首页](../README.md) · [界面设计](design.md) · [验收记录](validation.md)
+[返回首页](../README.md) · [界面设计](design.md) · [发布验收](validation.md) · [显示与电源复核](power-review.md)
 
 ## 依赖和打包检查
 
@@ -120,7 +120,6 @@ pwsh -NoProfile -File .\scripts\tests\ui-test.ps1 -P2
 # 仅阻止测试窗口写入采样，核对诊断导出和恢复
 pwsh -NoProfile -File .\scripts\tests\ui-test.ps1 -P3
 pwsh -NoProfile -File .\scripts\tests\migration-test.ps1
-# 可用 -LegacyBinary 指定原始 Solume 0.7.0 EXE，以旧版实际生成的测试数据验证升级。
 pwsh -NoProfile -File .\scripts\tests\events.ps1
 pwsh -NoProfile -File .\scripts\tests\ui-test.ps1
 pwsh -NoProfile -File .\scripts\tests\ui-test.ps1 -Support
@@ -135,14 +134,14 @@ pwsh -NoProfile -File .\scripts\performance\handles.ps1 -Rounds 50
 cargo run --release --locked --example handle-lab
 # 反复打开与关闭隔离窗口，每轮先测从无后台启动，再测后台存活时重新打开
 pwsh -NoProfile -File .\scripts\performance\startup.ps1 -Runs 5
-# -Compare 指定旧版 EXE 路径。下例在打开后多观察 8 秒，再用两项日照计划测试唤起
+# -Compare 指定对照用的 EXE 路径。下例在打开后多观察 8 秒，再用两项日照计划测试唤起
 pwsh -NoProfile -File .\scripts\performance\startup.ps1 -Runs 5 -HoldSeconds 8 -SolarReopen
 # 通过隔离托盘左键回调唤起，包含宿主创建进程的时间
 pwsh -NoProfile -File .\scripts\performance\startup.ps1 -Runs 7 -SolarReopen -TrayReopen
 # ui-test.ps1 可传 -Binary 指向其他版本，截图前同时记录各页私有工作集和提交内存
 ~~~
 
-输出 target\release\lumenarc.exe。build.rs 生成图标并嵌入版本资源。smoke.ps1 需 PowerShell 7，在隔离目录启动真实后台和管道，用文件替代主题，用文件代替登录启动项、定位和高对比度，关闭主题广播，等待下一个整分钟检查调度。测试脚本使用 LUMENARC_TEST_DIR，并同步设置旧版兼容变量 SOLUME_TEST_DIR。正常使用时请勿设置这两个变量。测试产生的目录留在 target 下。详见 [验收记录](validation.md) 和 [性能分析](performance.md)。
+输出 target\release\lumenarc.exe。build.rs 生成图标并嵌入版本资源。smoke.ps1 需 PowerShell 7，在隔离目录启动真实后台和管道，用文件替代主题，用文件代替登录启动项、定位和高对比度，关闭主题广播，等待下一个整分钟检查调度。测试脚本会自动设置隔离目录。正常使用时请勿手动设置测试环境变量。测试产生的目录留在 target 下。详见 [验收记录](validation.md) 和 [性能测试](performance.md)。
 
 ## Windows 安装包
 
@@ -156,32 +155,20 @@ pwsh -NoProfile -File scripts/tests/installer-test.ps1 -PackageDirectory $out -C
 
 构建脚本默认调用发布构建，可用 `-Offline` 复用依赖缓存。也可传入同一提交已验证的 `-Binary` 和 `-Sha256`，避免误用旧程序。两个脚本均支持 `-Compiler` 指定 ISCC.exe，默认支持放在 `target/inno-tools/compiler` 的便携版。若未找到图标，请用 `-Icon` 指定本次构建生成的 LumenArc.ico。输出目录必须尚不存在。
 
-安装器包括应用、许可证、NOTICE、图标许可和当前提交对应的源码归档，排除本地 dist 历史包。构建目录中的 stage 保留供测试使用。回归脚本重新编译独立测试副本，替换安装标识、互斥量、快捷方式和注册表路径，不启动实际应用。对外发布前仍需对公开分支执行下方的隐私检查。
+安装器包括应用、许可证、NOTICE、图标许可和当前提交对应的源码归档，排除本地 dist 目录。构建目录中的 stage 保留供测试使用。回归脚本重新编译独立测试副本，替换安装标识、互斥量、快捷方式和注册表路径，不启动实际应用。对外发布前仍需对公开分支执行下方的隐私检查。
 
 ## 发布前隐私检查
 
 使用 PowerShell 7 在仓库根目录运行发布构建脚本。脚本会对工作目录、Cargo 缓存和构建目录应用 Rust 路径重映射，编译完成后核对 Windows 资源并检查 EXE。使用本地依赖缓存时可加 `-Offline`。直接运行 Cargo 默认构建不包含这些发布检查。
 
-在 GitHub 邮箱设置中确认专用的 noreply 地址，并仅对当前仓库设置 `git config --local user.email`。发布前检查实际待推送的分支。本地归档分支含有历史交付物，只推送通过检查的公开分支。以下示例中公开分支名为 `github`，普通 GitHub 克隆可改用 `main`。
+在 GitHub 邮箱设置中确认专用的 noreply 地址，并仅对当前仓库设置 `git config --local user.email`。发布前检查待推送的提交和程序。
 
 ~~~powershell
-.\scripts\release\privacy-test.ps1 -Ref github
+.\scripts\release\privacy-test.ps1 -Ref HEAD
 .\scripts\release\privacy-test.ps1 -Binary .\target\release\lumenarc.exe
-.\scripts\release\privacy-test.ps1 -Archive .\dist\LumenArc-0.8.2-r1-windows-x64.zip
 ~~~
 
-检查范围包括可达历史中的提交邮箱和敏感文件名、发布文件内的个人目录与常见邮箱特征，以及便携包内嵌的源码 ZIP。检查不会上传文件。截图、文档内容和自定义文件仍需人工复核。
-
-## 发布归档
-
-重建 0.8.2-r1 发布包时，请使用 `pwsh -NoProfile -File .\scripts\release\package.ps1 -Ref v0.8.2-r1 -Revision r1`。修订号同时用于便携包与内嵌源码包的文件名，EXE 版本仍为 0.8.2。先核对草稿中的四个附件与摘要，再发布正式版。
-
-GitHub 分支提供源码、文档、测试脚本和界面截图。验收及性能记录中的 `dist/` 路径指向本地发布归档。构建 EXE 不会自动更新归档。
-
-在已有交付图标的本地归档仓库中，先完成发布构建并准备好公开提交，再运行 `pwsh -NoProfile -File .\scripts\release\package.ps1 -Ref github`。脚本从指定提交导出源码，核对构建输入、内嵌图标和 EXE，在新的临时目录生成便携包、独立源码包和发布专用 SHA-256 清单。打包不会改动已发布的文件。
-
-在含有完整发布归档的本地仓库中，可以运行 `pwsh -NoProfile -File .\scripts\release\distribution-test.ps1`，对照 `dist/SHA256SUMS.txt` 核对已跟踪的交付文件。GitHub 检出和独立源码包不含这些归档，构建和常规测试均可跳过此项。
-
+检查范围包括可达历史中的提交邮箱和敏感文件名，以及发布文件内的个人目录与常见邮箱特征。[打包脚本](../scripts/release/package.ps1)还会检查便携包及内嵌的源码 ZIP。检查不会上传文件。截图、文档内容和自定义文件仍需人工复核。
 
 ## 统一适配器回归
 
