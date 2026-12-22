@@ -4,9 +4,9 @@
 
 晨昏线可以按固定时间或当地日出日落，自动调整 Windows 11 的颜色模式、屏幕亮度、刷新率、待机设置和电源模式。你可以让任务栏在日落时变暗，应用到晚上 8 点再切换深色，也可以为内屏和外接显示器设置不同的夜间亮度。
 
-**[下载 v0.10.1 Windows x64 便携包](https://github.com/KripLex/LumenArc/releases/download/v0.10.1/LumenArc-0.10.1-windows-x64.zip)** · [单独下载 EXE](https://github.com/KripLex/LumenArc/releases/download/v0.10.1/LumenArc.exe) · [校验值](https://github.com/KripLex/LumenArc/releases/download/v0.10.1/SHA256SUMS.txt) · [更新记录](CHANGELOG.md)
+**[下载 v0.1.0 Windows x64 便携包](https://github.com/KripLex/LumenArc/releases/download/v0.1.0/LumenArc-0.1.0-windows-x64.zip)** · [单独下载 EXE](https://github.com/KripLex/LumenArc/releases/download/v0.1.0/LumenArc.exe) · [校验值](https://github.com/KripLex/LumenArc/releases/download/v0.1.0/SHA256SUMS.txt) · [更新记录](CHANGELOG.md)
 
-**v0.10.1** 加强了 Windows 电源与凭据读取时的指针检查，更新了跨平台依赖，修复了便携包中开发文档的源码链接。从 v0.10.0 升级可直接沿用原有计划和设备备份。
+**v0.1.0** 是重新编号后的首个正式版。使用旧版 0.10.x 的用户请手动下载，退出旧版后台后再运行新版。
 
 概览显示晨昏时间轴、当前状态和自动化记录。手动改色请打开「颜色模式」，暂停或恢复全部计划请使用侧栏底部的按钮。
 
@@ -80,7 +80,7 @@ MX 8.3 和 M6 1K 的有线及 2.4G 实测回报率已内置，兼容性检查通
 
 **恢复原值**　停用计划或退出程序会保留当前系统设置。要回到启用前的值，请在对应页面选择「恢复原始设置」并核对清单。操作成功后该页会停用，规则仍会保留。详见[恢复说明](docs/guide.md#恢复启用前的设置)。
 
-v0.10.1 沿用 v0.10.0 的界面。以上截图来自 v0.10.0，使用示例位置和模拟显示器。
+以上截图来自重新编号前的 v0.10.0，使用示例位置和模拟显示器。
 
 ## 外接设备
 
