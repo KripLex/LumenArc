@@ -4,7 +4,7 @@
 
 ## 0.1.1 · Windows 11 x64
 
-[正式版](https://github.com/KripLex/LumenArc/releases/tag/v0.1.1)对应提交 `8d830d8`。[Windows 回归检查](https://github.com/KripLex/LumenArc/actions/runs/51069746285)通过。
+验收对应[提交 `8d830d8`](https://github.com/KripLex/LumenArc/commit/8d830d8f168d090be07a201278c9e288508faee8)。[Windows 回归检查](https://github.com/KripLex/LumenArc/actions/runs/51069746285)通过。
 
 | 检查项 | 结果 |
 | --- | --- |
