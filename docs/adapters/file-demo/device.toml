@@ -1,0 +1,16 @@
+schema_version = 1
+
+[device]
+id = "demo.file"
+name = "示例耳机（模拟）"
+category = "headset"
+author = "LumenArc"
+
+[adapter]
+type = "file"
+path = "status.json"
+interval = 30
+
+[capabilities]
+battery = true
+charging = true

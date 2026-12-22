@@ -1,0 +1,27 @@
+schema_version = 2
+
+[device]
+id = "demo.dual"
+name = "双连接鼠标（模拟）"
+category = "mouse"
+author = "LumenArc"
+
+[adapter]
+type = "python"
+path = "adapter.py"
+interpreter = 'C:\Python312\python.exe'
+mode = "persistent"
+interval = 5
+timeout = 3
+
+[capabilities]
+battery = true
+charging = true
+polling_rate_read = true
+polling_rate_write = true
+restore = true
+linked = false
+
+[connections]
+usb = [125, 500, 1000, 2000]
+receiver = [125, 500, 1000]

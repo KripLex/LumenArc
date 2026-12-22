@@ -1,0 +1,180 @@
+晨昏线 LumenArc  |  外接设备适配器开发指南  |  接口 v2
+
+要显示电量，先完成第 1 节。要直接访问设备，再看第 2 至 4 节。
+要修改回报率，还须实现第 5 节的校验、备份和恢复流程。
+本文件供离线查阅。适配器放在同级子目录里，请勿把配置写进本文档。
+
+1  用两个文件接入模拟耳机
+────────────────────────
+在「外接设备 → 管理适配器 → 打开设备目录」中新建 demo-headset 文件夹。
+目录结构如下。打开资源管理器的「文件扩展名」，避免保存成 device.toml.txt。
+
+%LOCALAPPDATA%\LumenArc\devices\
+    demo-headset\
+        device.toml
+        status.json
+
+将下面两段分别保存为 UTF-8 纯文本，不含标题和空行外的说明。
+
+【device.toml · 只读】
+schema_version = 2
+
+[device]
+id = "demo.headset"
+name = "蓝牙耳机（模拟）"
+category = "headset"
+
+[adapter]
+type = "file"
+path = "status.json"
+interval = 30
+
+[capabilities]
+battery = true
+charging = true
+
+【status.json】
+{"readings":[{},{"present":true,"bluetooth":true,"percent":76,"flag":true}]}
+
+点击「刷新设备」，应看到模拟耳机电量 76%。把 76 改为 55，保存并刷新，
+应更新为 55%。将内容改为 {"readings":[{},{}]} 可以模拟断开。
+超过 90 秒没有更新会过期，重新保存即可。接入真实数据时，由外部程序在
+同一目录写好临时文件，再原子替换 status.json。文件模式不运行程序。
+
+2  选择适配方式
+────────────────
+file        已有程序能生成 JSON。只读，入口为 .json，使用默认 oneshot。
+python      入口为 .py。指定可信 python.exe 的绝对路径，最长 220 字节。
+            宿主使用 python.exe -I -B 脚本路径 启动，依赖装入对应环境。
+executable  入口为 .exe。与 file 一样，不填写 interpreter。
+
+程序可选 oneshot（默认，每次请求启动一次）或 persistent（常驻，适合设备
+监听和保持连接）。工作目录为当前设备子目录。下面是双连接鼠标的清单示例。
+需要自行提供 adapter.py 并修改解释器路径。尚未验证设备协议时，请先删除
+polling_rate_write 和 restore 两行，只实现 status。
+
+【device.toml · 程序】
+schema_version = 2
+
+[device]
+id = "example.dual-mouse"
+name = "双连接鼠标"
+category = "mouse"
+author = "Example"
+
+[adapter]
+type = "python"
+path = "adapter.py"
+interpreter = 'C:\Python312\python.exe'
+mode = "persistent"
+interval = 5
+timeout = 3
+
+[capabilities]
+battery = true
+charging = true
+polling_rate_read = true
+polling_rate_write = true
+restore = true
+linked = false
+
+[connections]
+usb = [125, 500, 1000, 2000]
+receiver = [125, 500, 1000]
+
+3  清单和适配规则
+──────────────────
+• 每个设备一个直属子目录，最多 16 个社区目录。目录名最长 80 字节。
+  device.toml 最大 16 KiB。使用 schema_version = 2，不添加未知字段或
+  [schedule]。固定时间、日出日落、手动覆盖和计划启停由宿主管理。
+• id 是保存计划的稳定标识，长度 1–48，只用小写英文字母、数字、点、
+  短横线和下划线，不能以点开头。禁止重复或占用 cherry.mx83、keychron.m6-1k。
+  name 必填，最多 72 字节。category 必填，最多 24 字节，例如 mouse、
+  keyboard、headset。author 可省略，最多 64 字节。
+• path 只写本目录文件名，最长 80 个 ASCII 字符，限字母、数字、点、
+  短横线、下划线或空格。不能以点开头或以点、空格结尾。不要使用链接、
+  子路径或命令行参数。程序、脚本和解释器各不超过 128 MiB。
+• interval 为轮询间隔，5–3600 秒，默认 30。状态文件超过 3 倍间隔过期。
+  timeout 为每次程序请求的超时，1–15 秒，默认 5。写入前后还要各查询一次。
+• capabilities 中的布尔值默认 false。battery 启用电量，charging 启用
+  充电标记。若 flag 表示外部供电而非正在充电，同时设置 external_power = true。
+• 只有程序适配器允许写入。polling_rate_write 需要 polling_rate_read，
+  且至少一种连接有可选档位。restore 需要 polling_rate_write。
+  usb 与 receiver 各最多 12 个不重复的整数，范围 1–32000 Hz。空列表只读。
+  两种连接档位相同时，可用 [polling_rate] 下的 options 数组替代整个
+  [connections]。若硬件写一次会同时更改两组值，设置 linked = true，
+  两个列表须相同，回读的两组值也须一致。
+
+4  请求和状态接口
+──────────────────
+所有响应为单个 UTF-8 JSON 对象，无 BOM，最多 8192 字节（含换行）。
+标准输出只写协议数据。不要打印调试日志或主动推送，主程序不保留标准错误。
+
+oneshot 按下列顺序接收命令行参数。尖括号替换为十进制数字。成功退出码为 0。
+    status
+    set-polling-rate <Hz> <slot> <session> <from>
+    restore <slot> <session> <from>
+
+persistent 启动时不加命令参数。从 stdin 每次读一行 JSON，向 stdout 回一行
+并立即刷新缓冲区。收到 EOF 时退出。超时或授权撤销时进程可能被终止。
+状态请求示例
+{"op":"status","refresh":true}
+
+refresh 为 true 时主动核验设备，为 false 时可返回最新监听结果。
+三种模式使用相同的状态格式。以下示例表示 USB 在线、当前 1000 Hz。
+{"readings":[{"present":true,"percent":85,"flag":false,"supported":true,"session":42,"rates":[1000,500]},{}]}
+
+readings 必须正好两个对象。slot 0 为 USB，slot 1 为接收器或蓝牙。
+两端同时在线时优先 USB。省略的字段按 false、0 或 null 处理。
+    present     是否在线。无法区分多个候选设备时设置 ambiguous = true。
+    bluetooth   仅用于槽 1。蓝牙及标记 other = true 的其他连接只读。
+    percent     0–100 的整数或 null。flag 为布尔值或 null。
+    rates       [有线档位,无线档位]，未知填 null。返回已保存的 Hz，
+                不使用瞬时测量频率。当前槽位的值必须在声明范围内才可写。
+    supported   已验证型号、固件、协议及身份，能安全写入时才设为 true。
+    session     非零无符号 64 位整数。同一会话保持不变，重连后必须更新。
+                oneshot 也须跨进程核验。示例的 42 不能硬编码为实际会话。
+    waiting     睡眠、低电量等暂不能写入时设为 true。
+    listening   接收器等待设备事件时可设为 true，不能把旧缓存当作已就绪。
+    at          可省略，Unix 秒。社区适配器的接收时间由宿主记录。
+
+5  写入、恢复和取消
+────────────────────
+下面的请求与回复逐对对应。from 是调用前确认的档位，to 是目标档位。
+假设原值为 1000 Hz，先改成 500 Hz，再恢复。单次模式也使用相同的回复。
+
+{"op":"set-polling-rate","slot":0,"session":42,"from":1000,"to":500}
+{"success":true,"polling_rate":500}
+
+{"op":"restore","slot":0,"session":42,"from":500}
+{"success":true,"polling_rate":1000}
+
+① 实际写入前再次验证设备身份、固件、连接、session、from、就绪状态和目标
+  范围。身份不明、断连、换机、休眠或无法验证协议时禁止写入。
+② 首次修改前可靠备份原始配置，按设备和连接区分，禁止覆盖官方备份。
+  只改目标字段，写后回读核对。恢复必须返回实际恢复档位。宿主也会再次
+  查询状态，校验会话、当前值与联动关系。确认恢复后宿主将停用相应计划。
+③ 明确未动硬件、仅需稍后重试时回复 {"success":false,"deferred":true}。
+  普通失败回复 {"success":false}。结果不确定时保留备份，停止自动重试，
+  核对实物及配置后再处理。不得把可能已经写入的结果标记为 deferred。
+④ 常驻模式可能收到 {"op":"cancel"}，表示排队的自动任务失效。取消消息
+  本身没有回复。若尚未写入，向原请求回复 deferred。已经进入硬件事务时
+  完成核验，向原请求报告实际结果。耗时操作应能同时接收取消消息。
+
+6  安装、验证与排错
+────────────────────
+• 先用模拟数据检查在线、断开、过期和错误响应，再测试换机、掉线、休眠、
+  无效会话、备份失败与恢复。未取得可信协议依据时保持只读。
+• 点击「刷新设备」。程序模式须确认「允许运行」，写入另行授权，自动计划
+  也须单独启用。程序以当前用户权限运行，关闭设置窗口后仍可能继续轮询。
+  只读授权限制宿主请求，不能隔离第三方代码。请先核对目录内容和依赖。
+• 找不到设备时，检查子目录层级、文件扩展名、UTF-8 编码、清单字段和 ID。
+  无状态时检查文件时间、程序退出码、输出大小、换行、刷新缓冲和超时。
+  无法写入时检查授权、当前槽位、档位列表、supported、session 和 waiting。
+• 更换目录名、清单、程序入口或解释器后重新刷新并核对授权。DLL 和 Python
+  依赖须自行核查。移除时先按需恢复原值，撤销授权，移出子目录，再刷新。
+
+完整规范和示例源码（联网可选）
+https://github.com/KripLex/LumenArc/blob/main/docs/device-adapter-spec.md
+https://github.com/KripLex/LumenArc/tree/main/docs/adapters
+旧版 v1 的状态和参数格式不同，请参阅 docs/device-adapter-v1.md。

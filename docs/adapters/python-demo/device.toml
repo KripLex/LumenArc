@@ -1,0 +1,20 @@
+schema_version = 1
+
+[device]
+id = "demo.python"
+name = "示例键盘（模拟）"
+category = "keyboard"
+author = "LumenArc"
+
+[adapter]
+type = "python"
+path = "adapter.py"
+# Replace with the absolute path of a trusted local Python installation.
+interpreter = 'C:\Python312\python.exe'
+interval = 30
+timeout = 5
+
+[capabilities]
+battery = true
+charging = true
+polling_rate_read = true

@@ -1,0 +1,26 @@
+schema_version = 2
+
+[device]
+id = "keychron.m6-1k"
+name = "Keychron M6 1K"
+category = "mouse"
+author = "KripLex"
+
+[adapter]
+type = "executable"
+path = "keychron-m6-1k.exe"
+mode = "persistent"
+interval = 5
+timeout = 15
+
+[capabilities]
+battery = true
+charging = true
+polling_rate_read = true
+polling_rate_write = true
+linked = true
+external_power = false
+
+[connections]
+usb = [125, 500, 1000]
+receiver = [125, 500, 1000]

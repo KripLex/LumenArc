@@ -1,0 +1,51 @@
+name: Windows regression
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare pinned toolchain
+        run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: ./scripts/tests/dependencies.ps1
+      - run: ./scripts/tests/portable-links.ps1
+      - run: ./scripts/tests/local-files.ps1
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked --bin lumenarc
+      - run: cargo fmt --manifest-path src/peripherals/official/Cargo.toml --check
+      - run: cargo test --manifest-path src/peripherals/official/Cargo.toml --locked --all-targets
+      - run: cargo clippy --manifest-path src/peripherals/official/Cargo.toml --locked --all-targets -- -D warnings
+      - run: ./scripts/tests/adapter-test.ps1 -Binary ./target/debug/lumenarc.exe -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/adapter-v2-test.ps1 -Binary ./target/debug/lumenarc.exe -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/adjustment-regression.ps1 -Binary ./target/debug/lumenarc.exe
+      - run: ./scripts/tests/build-record.ps1
+      - run: ./scripts/tests/review-adapters.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/review-v1.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/review-power.ps1
+      - run: ./scripts/tests/review-capacity.ps1
+      - run: ./scripts/tests/probe-adapters.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/probe-display.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/probe-brightness.ps1
+      - run: ./scripts/tests/probe-history.ps1
+      - run: ./scripts/tests/probe-v1.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/probe-capacity.ps1
+      - run: ./scripts/tests/probe-handoff.ps1
+      - run: ./scripts/tests/edges.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/incomplete.ps1 -Python (python -c "import sys; print(sys.executable)")
+      - run: ./scripts/tests/same-low.ps1
+      - run: ./scripts/tests/slow-exit.ps1
+      - run: ./scripts/tests/delay-exit.ps1

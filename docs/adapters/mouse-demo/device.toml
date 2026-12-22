@@ -1,0 +1,28 @@
+schema_version = 1
+
+[device]
+id = "demo.mouse"
+name = "示例鼠标（模拟）"
+category = "mouse"
+author = "LumenArc"
+
+[adapter]
+type = "executable"
+path = "adapter.exe"
+interval = 30
+timeout = 5
+
+[capabilities]
+battery = true
+charging = true
+polling_rate_read = true
+polling_rate_write = true
+restore = true
+
+[polling_rate]
+options = [125, 250, 500, 1000]
+
+[schedule]
+mode = "fixed"
+times = [420, 1140]
+hz = [1000, 500]

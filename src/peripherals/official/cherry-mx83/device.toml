@@ -1,0 +1,26 @@
+schema_version = 2
+
+[device]
+id = "cherry.mx83"
+name = "CHERRY MX 8.3"
+category = "keyboard"
+author = "KripLex"
+
+[adapter]
+type = "executable"
+path = "cherry-mx83.exe"
+mode = "persistent"
+interval = 5
+timeout = 15
+
+[capabilities]
+battery = true
+charging = true
+polling_rate_read = true
+polling_rate_write = true
+linked = false
+external_power = true
+
+[connections]
+usb = [125, 250, 500, 1000, 2000, 4000, 8000]
+receiver = [125, 250, 500, 1000]

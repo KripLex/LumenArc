@@ -1,0 +1,15 @@
+schema_version = 2
+
+[device]
+id = "demo.headset"
+name = "蓝牙耳机（模拟）"
+category = "headset"
+
+[adapter]
+type = "file"
+path = "status.json"
+interval = 30
+
+[capabilities]
+battery = true
+charging = true
