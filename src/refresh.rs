@@ -147,6 +147,9 @@ impl Monitor {
     fn permits(&self, hz: u32) -> bool {
         self.options.contains(&hz) && self.verified.contains(&hz)
     }
+    pub fn can_restore(&self, original: u32) -> bool {
+        self.reason.is_empty() && self.options.contains(&original)
+    }
     pub fn can_edit_plan(&self, rule: &Rule) -> bool {
         self.reason.is_empty() || rule.plan.mode == 0
     }
@@ -526,9 +529,7 @@ impl Manager {
                 }
             }
             Action::Resume(_) => p.hold = None,
-            Action::Restore(_)
-                if m.reason.is_empty() && p.original.is_some_and(|v| m.options.contains(&v)) =>
-            {
+            Action::Restore(_) if p.original.is_some_and(|v| m.can_restore(v)) => {
                 let to = p.original.unwrap();
                 job = Some(Job {
                     guard: None,
@@ -915,6 +916,17 @@ mod tests {
                 assert_ne!(r.rates[0][slot], r.rates[1][slot]);
             }
         }
+    }
+    #[test]
+    fn restore_requires_supported_monitor_and_available_original() {
+        let mut m = Monitor {
+            options: vec![60000, 120000],
+            ..Default::default()
+        };
+        assert!(m.can_restore(60000));
+        assert!(!m.can_restore(59940));
+        m.reason = "镜像显示".into();
+        assert!(!m.can_restore(60000));
     }
     #[test]
     fn only_verified_and_still_available_rates_may_be_scheduled() {

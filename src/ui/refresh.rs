@@ -222,7 +222,7 @@ impl Panel {
                 p.muted_badge("手动")
             };
             let mut header_right = row().gap(px(6.));
-            if m.held {
+            if m.held && m.reason.is_empty() {
                 header_right = header_right.child(
                     self.named_btn("恢复计划", send(Rate::Resume(key.clone())), cx)
                         .h(px(26.))
@@ -232,7 +232,7 @@ impl Panel {
             }
             if let Some(orig) = m.original {
                 header_right = header_right.child(
-                    self.named_btn(
+                    self.btn_styled(
                         format!("恢复 {}", hz(orig)),
                         Action::Review(
                             format!(
@@ -243,6 +243,9 @@ impl Panel {
                             ),
                             Cmd::Display(Rate::RestoreChecked(key.clone(), m.mhz, orig)),
                         ),
+                        ButtonStyle::Standard,
+                        false,
+                        !m.can_restore(orig),
                         cx,
                     )
                     .h(px(26.))
@@ -297,6 +300,16 @@ impl Panel {
                 }
                 body = body.child(card.child(notice));
                 continue;
+            }
+            if let Some(orig) = m.original.filter(|&rate| !m.can_restore(rate)) {
+                card = card.child(p.banner(
+                    StatusTone::Warn,
+                    '\u{e7ba}',
+                    format!(
+                        "当前模式不支持原刷新率 {}，请在 Windows 中恢复显示模式后重新检测。",
+                        hz(orig)
+                    ),
+                ));
             }
             if !m.fault.is_empty() {
                 let mut fault_banner = p.banner(StatusTone::Error, '\u{e783}', m.fault.clone());

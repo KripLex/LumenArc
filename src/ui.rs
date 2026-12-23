@@ -3,6 +3,7 @@ mod peripherals;
 mod power_page;
 mod refresh;
 mod safety;
+mod test_layout;
 use power_page::Edit;
 mod previews;
 mod support;
@@ -387,11 +388,45 @@ fn automation_status(paused: bool, high: bool) -> (&'static str, StatusTone) {
         ("后台运行中", StatusTone::Ok)
     }
 }
+fn power_destination(group: usize) -> Action {
+    if group == 0 {
+        Action::DisplayTab(false)
+    } else {
+        Action::Page(Page::DEVICES[group])
+    }
+}
+fn issue_destination(v: &View, sample_failed: bool) -> Option<Action> {
+    if v.errors.iter().any(Option::is_some) {
+        Some(Action::Page(Page::Colors))
+    } else if let Some(g) = v
+        .power
+        .faults
+        .iter()
+        .zip(v.cfg.power.enabled)
+        .position(|(&fault, enabled)| fault && enabled)
+    {
+        Some(power_destination(g))
+    } else if v.display.storage_error || v.display.monitors.iter().any(|m| !m.fault.is_empty()) {
+        Some(Action::DisplayTab(true))
+    } else if v.peripherals.iter().any(|d| d.failed) {
+        Some(Action::Page(Page::Peripherals))
+    } else if v.activity_error
+        || v.storage_error
+        || !v.tray
+        || !v.watching
+        || v.sample_error
+        || sample_failed
+    {
+        Some(Action::Page(Page::Diagnostics))
+    } else {
+        None
+    }
+}
 fn header_status_action(
     connected: bool,
     loading: bool,
     pending_power: Option<usize>,
-    needs_check: bool,
+    issue: Option<Action>,
     paused: bool,
 ) -> Option<(Action, &'static str)> {
     if loading && !connected {
@@ -399,9 +434,9 @@ fn header_status_action(
     } else if !connected {
         Some((Action::Connect, "点击重新连接后台"))
     } else if let Some(group) = pending_power {
-        Some((Action::Page(Page::DEVICES[group]), "点击前往处理待恢复项"))
-    } else if needs_check {
-        Some((Action::Page(Page::Diagnostics), "点击前往诊断页查看详情"))
+        Some((power_destination(group), "点击前往处理待恢复项"))
+    } else if let Some(destination) = issue {
+        Some((destination, "点击前往对应页面检查"))
     } else if paused {
         Some((Action::ToggleAutomation(false), "点击恢复自动化计划"))
     } else {
@@ -1302,9 +1337,13 @@ impl Panel {
                 }
             }
             Action::DisplayTab(tab) => {
+                self.page = Page::Brightness;
                 self.rates_tab = tab;
+                self.scroll.set_offset(point(px(0.), px(0.)));
                 if tab {
                     self.send(Cmd::Display(crate::refresh::Action::Scan), cx)
+                } else {
+                    self.send(Cmd::ScanPower, cx)
                 }
             }
             Action::RateDraft(key, rule) => {
@@ -1973,6 +2012,9 @@ impl Panel {
         let order_idx = Page::ORDER.iter().position(|p| *p == index).unwrap_or(0);
         let mut item = div()
             .id(("nav-btn", index as usize))
+            .when(test_layout::enabled(), |d| {
+                d.child(test_layout::mark(format!("nav-{}", index.title())))
+            })
             .focusable()
             .tab_stop(self.confirm.is_none())
             .track_focus(&self.nav_focus[order_idx])
@@ -2264,6 +2306,18 @@ impl Panel {
             })
             .hover(move |d| d.bg(hover))
             .active(move |d| d.bg(active));
+        if test_layout::enabled() {
+            let name = match &a {
+                Action::Mode(i, m) => format!("mode-{i}-{m}"),
+                Action::Send(Cmd::Paint(i, b)) => format!("paint-{i}-{b}"),
+                Action::Appearance(i) => format!("theme-{i}"),
+                Action::Sampling => "sampling".into(),
+                Action::Accept => "accept".into(),
+                Action::Cancel => "cancel".into(),
+                _ => text.to_string(),
+            };
+            control = control.child(test_layout::mark(name));
+        }
         if style == ButtonStyle::Toggle {
             control = control
                 .bg(rgba(0x00000000))
@@ -2699,28 +2753,14 @@ impl Render for Panel {
             .child(sidebar_links.vertical_scrollbar(&self.nav_scroll))
             .child(nav_footer);
         let pending_power = v.power.pending.iter().position(|&pending| pending);
-        let needs_check = v
-            .power
-            .faults
-            .iter()
-            .zip(v.cfg.power.enabled)
-            .any(|(&fault, enabled)| fault && enabled)
-            || v.display.monitors.iter().any(|m| !m.fault.is_empty())
-            || v.peripherals.iter().any(|d| d.failed)
-            || v.activity_error
-            || v.storage_error
-            || v.errors.iter().any(Option::is_some)
-            || !v.tray
-            || !v.watching
-            || v.sample_error
-            || self.samples.failed;
+        let issue = issue_destination(v, self.samples.failed);
         let (state, tone) = if self.loading && !self.connected {
             ("正在读取…", StatusTone::Warn)
         } else if !self.connected {
             ("后台未连接", StatusTone::Error)
         } else if pending_power.is_some() {
             ("原始设置待恢复", StatusTone::Warn)
-        } else if needs_check {
+        } else if issue.is_some() {
             ("需要检查", StatusTone::Warn)
         } else {
             automation_status(v.state.paused, high)
@@ -2736,7 +2776,7 @@ impl Render for Panel {
             self.connected,
             self.loading,
             pending_power,
-            needs_check,
+            issue,
             v.state.paused,
         );
         if let Some((action, tip)) = status_action {
@@ -2748,6 +2788,9 @@ impl Render for Panel {
             header_status = header_status.child(
                 status_pill
                     .id("header-status-pill")
+                    .when(test_layout::enabled(), |d| {
+                        d.child(test_layout::mark("status"))
+                    })
                     .cursor_pointer()
                     .hover(move |d| d.bg(hover_bg).opacity(0.9))
                     .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
@@ -2809,8 +2852,8 @@ impl Render for Panel {
                         crate::power::GROUPS[g]
                     ),
                 );
-                if self.page != Page::DEVICES[g] {
-                    alert = alert.child(self.btn("前往处理", Action::Page(Page::DEVICES[g]), cx));
+                if self.page != Page::DEVICES[g] || (g == 0 && self.rates_tab) {
+                    alert = alert.child(self.btn("前往处理", power_destination(g), cx));
                 }
                 body = body.child(alert);
             }
@@ -3258,12 +3301,7 @@ impl Render for Panel {
                                 row()
                                     .gap(px(8.))
                                     .child(self.btn("使用 Windows 定位", Action::Geo, cx))
-                                    .child(self.btn_disabled(
-                                        "清除缓存",
-                                        Action::Send(Cmd::Clear),
-                                        v.state.cache.is_none() && !v.state.geo,
-                                        cx,
-                                    )),
+                                    .child(self.btn("清除缓存", Action::Send(Cmd::Clear), cx)),
                             ),
                     ),
             );
@@ -3345,7 +3383,9 @@ impl Render for Panel {
                         .child(fields)
                         .child(actions),
                 )
-                .child(p.hint("本机离线计算日出日落；清除定位缓存不影响手动坐标。"));
+                .child(
+                    p.hint("清除缓存会停用自动定位并取消正在进行的定位请求，手动坐标不受影响。"),
+                );
         } else if self.page == Page::Diagnostics {
             body = self.diagnostics(body, p, cx);
         } else {
@@ -3853,6 +3893,7 @@ impl Render for Panel {
             .text_size(px(14.))
             .text_color(rgb(p.ink))
             .bg(p.shell_bg())
+            .when(test_layout::enabled(), |d| d.child(test_layout::frame()))
             .child(nav)
             .child(content);
         if let Some(question) = &self.confirm {
@@ -4389,26 +4430,71 @@ mod status_tests {
         );
     }
     #[test]
+    fn warnings_select_the_affected_page_and_display_tab() {
+        use super::{Action, View, header_status_action, issue_destination};
+        let mut v = View {
+            tray: true,
+            watching: true,
+            ..View::default()
+        };
+        assert!(issue_destination(&v, false).is_none());
+        assert!(matches!(
+            issue_destination(&v, true),
+            Some(Action::Page(Page::Diagnostics))
+        ));
+        v.display.storage_error = true;
+        assert!(matches!(
+            issue_destination(&v, false),
+            Some(Action::DisplayTab(true))
+        ));
+        assert!(matches!(
+            header_status_action(true, false, Some(0), issue_destination(&v, false), true),
+            Some((Action::DisplayTab(false), _))
+        ));
+        v.cfg.power.enabled = [true; 3];
+        for (i, dest) in Page::DEVICES.into_iter().enumerate() {
+            v.power.faults = [false; 3];
+            v.power.faults[i] = true;
+            let action = issue_destination(&v, false);
+            if i == 0 {
+                assert!(matches!(action, Some(Action::DisplayTab(false))))
+            } else {
+                assert!(matches!(action,Some(Action::Page(p)) if p==dest))
+            }
+        }
+        v.errors[0] = Some("写入失败".into());
+        assert!(matches!(
+            issue_destination(&v, false),
+            Some(Action::Page(Page::Colors))
+        ));
+    }
+    #[test]
     fn header_status_action_routes_actionable_states() {
         use super::{Action, ButtonStyle, action_fingerprint, header_status_action};
-        assert!(header_status_action(false, true, None, false, false).is_none());
+        assert!(header_status_action(false, true, None, None, false).is_none());
         assert!(matches!(
-            header_status_action(false, false, None, false, false),
+            header_status_action(false, false, None, None, false),
             Some((Action::Connect, _))
         ));
         assert!(matches!(
-            header_status_action(true, false, Some(1), true, true),
+            header_status_action(true, false, Some(1), Some(Action::Page(Page::Colors)), true),
             Some((Action::Page(Page::Standby), _))
         ));
         assert!(matches!(
-            header_status_action(true, false, None, true, true),
+            header_status_action(
+                true,
+                false,
+                None,
+                Some(Action::Page(Page::Diagnostics)),
+                true
+            ),
             Some((Action::Page(Page::Diagnostics), _))
         ));
         assert!(matches!(
-            header_status_action(true, false, None, false, true),
+            header_status_action(true, false, None, None, true),
             Some((Action::ToggleAutomation(false), _))
         ));
-        assert!(header_status_action(true, false, None, false, false).is_none());
+        assert!(header_status_action(true, false, None, None, false).is_none());
         assert_eq!(
             action_fingerprint(&Action::ToggleShortcuts, ButtonStyle::Standard, "快捷键"),
             action_fingerprint(

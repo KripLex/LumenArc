@@ -511,6 +511,9 @@ impl Coordinates {
                             .text_color(rgb(p.ink))
                             .child(label),
                     )
+                    .when(super::test_layout::enabled(), |d| {
+                        d.child(super::test_layout::mark(label))
+                    })
                     .child(input)
                     .child(
                         p.hint(hint)
@@ -735,6 +738,9 @@ pub(super) fn clock_popover(
                     list = list.child(
                         div()
                             .id(("clock-digit", (id * 2 + part) * 64 + n as usize))
+                            .when(super::test_layout::enabled(), |d| {
+                                d.child(super::test_layout::mark(format!("digit-{id}-{part}-{n}")))
+                            })
                             .flex()
                             .items_center()
                             .justify_center()
@@ -810,11 +816,17 @@ impl Editors {
             "系统日出偏移",
             "系统日落偏移",
         ][index];
-        div().flex().w(px(130.)).child(
-            NumberInput::new(&self.offsets[index])
-                .accessibility_label(label)
-                .disabled(busy),
-        )
+        div()
+            .flex()
+            .w(px(130.))
+            .when(super::test_layout::enabled(), |d| {
+                d.child(super::test_layout::mark(label))
+            })
+            .child(
+                NumberInput::new(&self.offsets[index])
+                    .accessibility_label(label)
+                    .disabled(busy),
+            )
     }
 
     pub(super) fn time(
@@ -857,6 +869,9 @@ impl Editors {
             },
         );
         row()
+            .when(super::test_layout::enabled(), |d| {
+                d.child(super::test_layout::mark(format!("time-{index}")))
+            })
             .gap(px(6.))
             .child(
                 TimeField::new(state)

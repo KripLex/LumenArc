@@ -485,6 +485,9 @@ impl Panel {
                 .child(title);
             div()
                 .id(("overview-item", page as usize))
+                .when(test_layout::enabled(), |d| {
+                    d.child(test_layout::mark(format!("overview-{}", page.title())))
+                })
                 .flex()
                 .items_center()
                 .gap(px(10.))
@@ -998,11 +1001,15 @@ impl Panel {
         let mut plan_head_left = row()
             .gap(px(8.))
             .child(p.heading_tinted(sec_icon, plan_title, sec_bg, sec_fg));
-        if self.v.cfg.power.enabled[g] && !self.v.state.paused && status.next[g].is_some() {
-            plan_head_left =
-                plan_head_left.child(p.soft_pill(format!("下次 {}", time(status.next[g], true))));
+        if self.power_dirty(g, cx) {
+            plan_head_left = plan_head_left.child(p.badge(p.amber_soft, p.amber, "未保存"));
         } else if !d.enabled[g] {
             plan_head_left = plan_head_left.child(p.soft_pill("未启用"));
+        } else if self.v.state.paused {
+            plan_head_left = plan_head_left.child(p.soft_pill("已暂停"));
+        } else if status.next[g].is_some() {
+            plan_head_left =
+                plan_head_left.child(p.soft_pill(format!("下次 {}", time(status.next[g], true))));
         }
         let mut card =
             p.card()
@@ -1707,6 +1714,8 @@ impl Panel {
                 } else {
                     p.accent
                 };
+                let (model, suffix) = screen_name(name);
+                let full_name = name.clone();
                 let mut screen_item = col().gap(px(6.)).child(
                     div()
                         .flex()
@@ -1715,7 +1724,9 @@ impl Panel {
                         .child(
                             row()
                                 .flex_none()
-                                .w(px(if self.compact { 116. } else { 150. }))
+                                .w(px(if self.compact { 152. } else { 196. }))
+                                .id(("brightness-device", idx))
+                                .tooltip(move |w, cx| Tooltip::new(full_name.clone()).build(w, cx))
                                 .gap(px(6.))
                                 .child(
                                     div()
@@ -1730,8 +1741,11 @@ impl Panel {
                                         .truncate()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_size(px(13.5))
-                                        .child(name.clone()),
+                                        .child(model.to_owned()),
                                 )
+                                .when_some(suffix, |r, suffix| {
+                                    r.child(p.soft_pill(suffix.to_owned()))
+                                })
                                 .when(held_screen, |r| {
                                     r.child(
                                         p.badge(p.amber_soft, p.amber, "保持")
@@ -1760,6 +1774,9 @@ impl Panel {
                                 .child(
                                     div()
                                         .w(px(40.))
+                                        .when(test_layout::enabled(), |d| {
+                                            d.child(test_layout::mark(format!("brightness-{idx}")))
+                                        })
                                         .flex()
                                         .justify_center()
                                         .font_family("Segoe UI")
@@ -2112,6 +2129,14 @@ impl Panel {
     }
 }
 
+fn screen_name(label: &str) -> (&str, Option<&str>) {
+    match label.rsplit_once(" · ") {
+        Some((model, id)) if id.len() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            (model, Some(id))
+        }
+        _ => (label, None),
+    }
+}
 fn supplies_differ(
     d: &Rules,
     g: usize,
@@ -2317,6 +2342,17 @@ fn col_box() -> Div {
 mod tests {
     use super::{Editor, Reconciled, Rules, View};
 
+    #[test]
+    fn device_suffix_survives_model_truncation() {
+        for id in ["a83f", "B927"] {
+            let label = format!("DELL · UltraSharp U2723QE · {id}");
+            assert_eq!(
+                super::screen_name(&label),
+                ("DELL · UltraSharp U2723QE", Some(id))
+            );
+        }
+        assert_eq!(super::screen_name("内置屏幕"), ("内置屏幕", None));
+    }
     #[test]
     fn screen_pairing_uses_full_identity_and_rejects_ambiguity() {
         use crate::refresh::Monitor;

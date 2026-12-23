@@ -1,4 +1,4 @@
-﻿param([string]$Binary,[string]$UpdateNext,[switch]$OnlineUpdate,[switch]$Adapters,[switch]$Peripherals,[switch]$RefreshRate,[switch]$SupplyOnly,[switch]$Safety,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery,[switch]$Power,[switch]$Dashboard,[switch]$DisplayChanges,[switch]$Interaction,[switch]$Uninstall)
+param([string]$Binary,[string]$UpdateNext,[switch]$OnlineUpdate,[switch]$Adapters,[switch]$Peripherals,[switch]$RefreshRate,[switch]$SupplyOnly,[switch]$Safety,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery,[switch]$Power,[switch]$Dashboard,[switch]$DisplayChanges,[switch]$Interaction,[switch]$Uninstall)
 $binaryPath=if ($Binary) { (Resolve-Path -LiteralPath $Binary -ErrorAction Stop).Path }
 . "$PSScriptRoot/../common/test-host.ps1" -Suite ui
 . "$PSScriptRoot/../common/test-artifact.ps1"
@@ -31,6 +31,8 @@ public static class LumenArcWindow {
  [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code,uint type);
  [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
  public struct Rect {public int x,y,width,height;}
+ public struct Point {public int x,y;}
+ [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr w,ref Point point);
 }
 "@
 function Test-LumenArcWindow {
@@ -54,6 +56,49 @@ function Send-WindowClick([double]$X,[double]$Y) {
   Start-Sleep -Milliseconds 45
  }
  Start-Sleep -Milliseconds 140
+}
+# Geometry is reported in logical pixels by the running isolated GPUI frame.
+# Never invoke actions directly: exercise real hit testing and focus.
+function Get-TestControl([string]$Name) {
+ $timer=[Diagnostics.Stopwatch]::StartNew()
+ do {
+   Test-LumenArcWindow
+   try {
+     $frame=Get-Content -LiteralPath "$d/ui-layout.json" -Raw |ConvertFrom-Json -AsHashtable
+     if($frame[0] -eq $ui.Id -and $frame[1].Contains($Name)){return $frame[1][$Name]}
+   } catch [IO.IOException] {}
+   Start-Sleep -Milliseconds 50
+ } while($timer.ElapsedMilliseconds -lt 3000)
+ throw "Missing GPUI control '$Name' in $d/ui-layout.json"
+}
+function Send-ControlClick([string]$Name,[double]$XRatio=0.5,[double]$YRatio=0.5){
+ $x,$y,$width,$height=Get-TestControl $Name
+ $client=New-Object LumenArcWindow+Rect
+ $null=[LumenArcWindow]::GetClientRect($window,[ref]$client)
+ $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
+ $py=$y+$height*$YRatio
+ # Wheel coordinates are physical screen pixels. Keep the pointer in the
+ # content pane and re-read layout after each scroll (including long lists).
+ $bottom=$client.height/$scale
+ if($Name -in '移除','全部移除','统一亮度','启用计划'){$bottom-=75}
+ if($py -lt 0 -or $py -ge $bottom){
+   $pt=New-Object LumenArcWindow+Point
+   $pt.x=[int]($client.width*0.7)
+   $pt.y=[int]($client.height*0.5)
+   if(![LumenArcWindow]::ClientToScreen($window,[ref]$pt)){throw 'Cannot locate content pane'}
+   $loc=($pt.y -shl 16) -bor ($pt.x -band 65535)
+   for($attempt=0;$attempt -lt 40;$attempt++){
+     $delta=if($py -lt 0){120}elseif($py -ge $bottom){-120}else{break}
+     Test-LumenArcWindow
+     if(![LumenArcWindow]::PostMessage($window,522,($delta -shl 16),$loc)){throw 'Content scroll failed'}
+     Start-Sleep -Milliseconds 95
+     $x,$y,$width,$height=Get-TestControl $Name
+     $py=$y+$height*$YRatio
+   }
+ }
+ $px=$x+$width*$XRatio
+ if($px -lt 0 -or $py -lt 0 -or $px*$scale -ge $client.width -or $py -ge $bottom){throw "Control '$Name' outside viewport at $px,$py"}
+ Send-WindowClick $px $py
 }
 function Save-WindowImage($Name){
  Start-Sleep -Milliseconds 380
@@ -103,6 +148,7 @@ function Test-WindowIcon($Handle) {
  if(![LumenArcWindow]::SendMessageTimeoutW($Handle,127,0,0,2,2000,[ref]$icon) -or !$icon){throw 'Missing WM_GETICON'}
 }
 function Start-TestWindow([switch]$Tray,[int]$Section=-1) {
+ [IO.File]::WriteAllText("$d/capture-layout",'1')
  if($Section -ge 0){$Tray=$true}
  $tag=([IO.File]::ReadAllText("$d/pipe-name")).Split('.')[-1]
  $title="晨昏线 · LumenArc（隔离测试）$tag"
@@ -248,15 +294,15 @@ try {
          Start-Sleep -Milliseconds 650
        }
        if($case -eq 'draft'){
-         Send-WindowClick 70 176
-         Send-WindowClick 745 109
+         Send-ControlClick nav-颜色模式
+         Send-ControlClick mode-0-1
          # Cancel the app's unsaved-draft prompt while silent uninstall waits.
          $p=Start-Process $remove -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -WindowStyle Hidden
          Start-Sleep -Milliseconds 1700
          Save-WindowImage uninstallDraft
          Send-WindowKey 27
          if(!$p.WaitForExit(30000) -or !$p.ExitCode -or $ui.HasExited -or $hostProcess.HasExited -or !(Test-Path $exe)){throw 'Draft was discarded'}
-         Send-WindowClick 724 609
+         Send-ControlClick 还原
          'PASS draft cancellation preserves the UI and installation'
        }
        $code=Invoke-TestSetup $remove "uninstall-$case"
@@ -279,36 +325,13 @@ try {
  if($UpdateNext){
    Start-TestWindow
    Start-Sleep -Milliseconds 650
-   Send-WindowClick 75 608
-   $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
-   $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](920*$scale),[int](640*$scale),20)
-   Start-Sleep -Milliseconds 240
-   for($i=0;$i -lt 12;$i++){
-     Test-LumenArcWindow
-     $null=[LumenArcWindow]::PostMessage($window,522,(-120 -shl 16),((500 -shl 16) -bor 670))
-     Start-Sleep -Milliseconds 25
-   }
+   Send-ControlClick nav-设置
    Save-WindowImage update
-   # Window decorations change the client height. Find the primary button
-   # inside the update row, away from its label and the lower shortcut bar.
-   $bmp=[Drawing.Bitmap]::new("$d/update.png")
-   try {
-     $x=[int](610*$scale)
-     $updateY=$null
-     for($y=$bmp.Height-[int](260*$scale); $y -lt $bmp.Height-[int](165*$scale); $y++){
-       $pixel=$bmp.GetPixel($x,$y)
-       if($pixel.B -gt $pixel.R+100 -and $pixel.B -gt 150){
-         $updateY=$y/$scale+12
-         break
-       }
-     }
-     if(!$updateY){throw 'Update button not visible'}
-   } finally {$bmp.Dispose()}
-   Send-WindowClick 640 $updateY
+   Send-ControlClick 立即更新
    Save-WindowImage update-confirm
    Send-WindowKey 27
    if(Get-ChildItem $app -Force -Filter '.lumenarc-update-*'){throw 'Updating without confirmation'}
-   Send-WindowClick 640 $updateY
+   Send-ControlClick 立即更新
    Send-WindowKey 13
    if($OnlineUpdate){
      function Wait-UpdateLog([string]$Pattern){
@@ -324,7 +347,7 @@ try {
         (Get-ChildItem $app -Force -Filter '.lumenarc-update-*') -or
         (Get-FileHash $exe).Hash -ne (Get-FileHash $binaryPath).Hash){throw 'Retry limit or cleanup'}
      Remove-Item -LiteralPath "$d/test-download-timeout"
-     Send-WindowClick 615 $updateY
+     Send-ControlClick 重新下载
      Send-WindowKey 13
      Wait-UpdateLog '测试：已接收部分更新包'
      Save-WindowImage update-progress
@@ -378,14 +401,14 @@ try {
      if((Invoke-LumenArcProbe Get).state.paused -ne $paused){throw 'Pause toggle lost focus'}
    }
    'PASS F04 Enter toggles pause twice'
-   Send-WindowClick 70 176
-   Send-WindowClick 745 109
-   Send-WindowClick 852 168
+   Send-ControlClick nav-颜色模式
+   Send-ControlClick mode-0-1
+   Send-ControlClick time-0 0.89
    # Default 07:00. Change hour, switch columns, change minute, confirm.
    foreach($key in 27,13,9,40,37,40,39,13){Send-WindowKey $key}
    Save-WindowImage clockResult
    # Closing the owner with an open picker must restore the trigger, not a hidden column.
-   Send-WindowClick 852 168
+   Send-ControlClick time-0 0.89
    Test-LumenArcWindow
    $null=[LumenArcWindow]::PostMessage($window,16,0,0)
    Start-Sleep -Milliseconds 400
@@ -394,11 +417,11 @@ try {
    Save-WindowImage confirmCancel
    # Cancel, reopen by keyboard, step the minute, then dismiss only the picker.
    foreach($key in 13,13,39,40,27){Send-WindowKey $key}
-   Send-WindowClick 835 609
+   Send-ControlClick 保存计划
    if((Invoke-LumenArcProbe Get).cfg.plans[0].times[0] -ne 482){throw 'Clock edit or modal Tab loop failed'}
    'PASS F02 B01 saved 08:02 after modal cancellation and keyboard reopen'
-   Send-WindowClick 70 216
-   Send-WindowClick 353 94
+   Send-ControlClick nav-显示参数
+   Send-ControlClick 屏幕刷新率
    Start-Sleep -Milliseconds 650
    $seq=(Invoke-LumenArcProbe Get).receipt.id[0]
    Start-QueuedRefresh
@@ -406,24 +429,24 @@ try {
    Wait-QueuedRefresh
    if((Invoke-LumenArcProbe Get).receipt.id[0] -ne ($seq+1)){throw 'Repeated display scans'}
    'PASS F05 five F5 presses issued one scan'
-   Send-WindowClick 70 608
+   Send-ControlClick nav-设置
    [IO.File]::WriteAllText("$d/mock-slow-transfer",'1')
    Start-QueuedRefresh
-   Send-WindowClick 285 346
+   Send-ControlClick 导出配置
    Wait-QueuedRefresh
    Start-Sleep -Milliseconds 1250
    if(!(Test-Path "$d/LumenArc-backup.toml")){throw 'Missing export'}
    $null=Invoke-LumenArcProbe Pause
    Start-Sleep -Milliseconds 5600
    Save-WindowImage afterTransfer
-   Send-WindowClick 72 557
+   Send-ControlClick 恢复自动化
    if((Invoke-LumenArcProbe Get).state.paused){throw 'Polling stalled after export'}
    'PASS F01 exported, observed external pause and resumed'
-   Send-WindowClick 70 410
+   Send-ControlClick nav-位置
    [IO.File]::WriteAllText("$d/mock-permission",'1')
    [IO.File]::WriteAllText("$d/mock-position",'[44.5,123.1]')
    Start-QueuedRefresh
-   Send-WindowClick 320 256
+   Send-ControlClick '使用 Windows 定位'
    Wait-QueuedRefresh
    Start-Sleep -Milliseconds 2400
    $v=Invoke-LumenArcProbe Get
@@ -433,8 +456,8 @@ try {
    $null=Invoke-LumenArcProbe Clear
    Start-TestWindow
    Start-Sleep -Milliseconds 900
-   Send-WindowClick 70 410
-   Send-WindowClick 320 256
+   Send-ControlClick nav-位置
+   Send-ControlClick '使用 Windows 定位'
    Send-WindowKey 116
    Start-Sleep -Milliseconds 4200
    $v=Invoke-LumenArcProbe Get
@@ -484,7 +507,7 @@ try {
    if($v.power.verified_low.'screen-in' -contains 5){throw 'Reset verification'}
    Start-TestWindow
    Start-Sleep -Milliseconds 500
-   Send-WindowClick 72 610
+   Send-ControlClick nav-设置
    Save-WindowImage safety
    Send-WindowClick 816 445
    $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
@@ -498,15 +521,15 @@ try {
  if ($SupplyOnly) {
    Start-TestWindow
    Start-Sleep -Milliseconds 800
-   Send-WindowClick 75 216
+   Send-ControlClick nav-显示参数
    Start-Sleep -Milliseconds 500
-   Send-WindowClick 353 94
+   Send-ControlClick 屏幕刷新率
    Start-Sleep -Milliseconds 600
-   Send-WindowClick 657 346
+   Send-ControlClick 供电状态
    Save-WindowImage supplyDraft
    $v=Invoke-LumenArcProbe Get
    if($v.cfg.manual -or $v.state.cache){throw 'Unexpected location'}
-   Send-WindowClick 834 609
+   Send-ControlClick 保存本页
    Start-Sleep -Milliseconds 650
    Test-LumenArcWindow
    if((Invoke-LumenArcProbe Get).display.monitors[0].rule.plan.mode -ne 3){throw 'Supply plan was not saved'}
@@ -564,7 +587,7 @@ try {
    if($s.monitors[0].held){throw 'Supply boundary'}
    Start-TestWindow -Section 1
    Start-Sleep -Milliseconds 650
-   Send-WindowClick 353 94
+   Send-ControlClick 屏幕刷新率
    Start-Sleep -Milliseconds 500
    Save-WindowImage refresh
    Close-TestWindow
@@ -585,12 +608,13 @@ try {
    Start-TestWindow -Section 4
    Start-Sleep -Milliseconds 950
    Save-WindowImage adapters
-   Send-WindowClick 275 382
+   Send-ControlClick 允许运行
+   $null=Get-TestControl accept
    Save-WindowImage adapterConsent
    Send-WindowKey 27
    if((Get-CommunityMouse).trusted){throw 'Grant on cancel'}
-   Send-WindowClick 275 382
-   Send-WindowClick 605 439
+   Send-ControlClick 允许运行
+   Send-ControlClick accept
    Start-Sleep -Milliseconds 1250
    Save-WindowImage adapterReading
    $a=(Get-CommunityMouse)
@@ -601,19 +625,19 @@ try {
      throw 'Expected rejection for non-UI permission grant'
    }catch{if($_.Exception.Message -notlike 'IPC failure*'){throw}}
    if((Get-CommunityMouse).write){throw 'Unexpected non-UI permission'}
-   Send-WindowClick 275 382
+   Send-ControlClick 允许写入
    Save-WindowImage adapterWriteConsent
-   Send-WindowClick 605 387
+   Send-ControlClick accept
    Start-Sleep -Milliseconds 850
    Save-WindowImage adapterWrite
    if(!(Get-CommunityMouse).write){throw 'Write grant missing'}
-   Send-WindowClick 368 556
+   Send-ControlClick '500'
    Start-Sleep -Milliseconds 850
    if((Get-CommunityMouse).status.polling_rate -ne 500){throw 'External manual rate selection'}
-   Send-WindowClick 275 382
+   Send-ControlClick 改为只读
    Start-Sleep -Milliseconds 850
    if((Get-CommunityMouse).write){throw 'Permission downgrade failed'}
-   Send-WindowClick 360 382
+   Send-ControlClick 撤销授权
    Start-Sleep -Milliseconds 850
    if((Get-CommunityMouse).trusted){throw 'Revoke failed'}
    'PASS UI-only write consent, manual rate, downgrade and revoke'
@@ -706,10 +730,10 @@ try {
        "PASS high contrast=$enabled idle backdrop updated in $elapsed ms"
      }
    } else { 'SKIP Mica unavailable' }
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Start-Sleep -Milliseconds 800
    Save-WindowImage offline
-   Send-WindowClick 834 520
+   Send-ControlClick 移除
    Save-WindowImage removed
    $bmp=[Drawing.Bitmap]::new("$d/removed.png")
    try {
@@ -722,8 +746,8 @@ try {
    Start-Sleep -Milliseconds 1150
    Save-WindowImage returned
    # Change another field to force a save even after cancelling the removal.
-   Send-WindowClick 848 155
-   Send-WindowClick 834 609
+   Send-ControlClick 启用计划
+   Send-ControlClick 保存本页
    $v=Invoke-LumenArcProbe Get
    if ($v.power.screens.Count -ne 2 -or $v.cfg.power.enabled[0] -or
        ($v.cfg.power.screens.'screen-out' -join ',') -ne '33,25,22,15' -or
@@ -735,7 +759,7 @@ try {
    [IO.File]::WriteAllText("$d/mock-offline",'1')
    $null=Invoke-LumenArcProbe ScanPower
    Start-Sleep -Milliseconds 1150
-   Send-WindowClick 834 560
+   Send-ControlClick 移除
    Save-WindowImage pendingBeforeRestart
    $bmp=[Drawing.Bitmap]::new("$d/pendingBeforeRestart.png")
    try {
@@ -757,8 +781,8 @@ try {
    } until ($v.power.screens_scanned -and $v.power.screens.Count -eq 2)
    Start-Sleep -Milliseconds 950
    Save-WindowImage onlineAfterRestart
-   Send-WindowClick 848 155
-   Send-WindowClick 834 609
+   Send-ControlClick 启用计划
+   Send-ControlClick 保存本页
    Start-Sleep -Milliseconds 400
    $v=Invoke-LumenArcProbe Get
    if (!$v.cfg.power.enabled[0] -or ($v.cfg.power.screens.'screen-out' -join ',') -ne '33,25,22,15' -or
@@ -792,10 +816,10 @@ try {
      [IO.File]::WriteAllText("$d/mock-verify-delay-ms",$delay[$case])
      Start-TestWindow
      Start-Sleep -Milliseconds 850
-     Send-WindowClick 70 216
+     Send-ControlClick nav-显示参数
      Start-Sleep -Milliseconds 950
-     Send-WindowClick 834 560
-     Send-WindowClick 834 609
+     Send-ControlClick 移除
+     Send-ControlClick 保存本页
      $deadline=[datetime]::UtcNow.AddSeconds(6)
      while (!(Test-Path -LiteralPath "$d/mock-verifying")) {
        if ([datetime]::UtcNow -gt $deadline) {throw 'Verification did not start'}
@@ -873,32 +897,33 @@ try {
    if(!$v.power.screens_scanned -or $v.power.readings -contains $null -or $v.cfg.power.enabled -contains $true){throw 'Missing passive readings'}
    # The entire color row is now a link. Never click a second coordinate
    # before checking the destination; it can be a live theme switch.
-   Send-WindowClick 745 324
+   Send-ControlClick overview-颜色模式
    Save-WindowImage overviewColors
+   $null=Get-TestControl mode-0-1
    $afterNavigation=Invoke-LumenArcProbe Get
    if (($afterNavigation.actual -join ',') -ne ($v.actual -join ',')){throw 'Navigation changed colors'}
-   Send-WindowClick 70 108
-   Send-WindowClick 72 557
+   Send-ControlClick nav-概览
+   Send-ControlClick 暂停自动化
    if(!(Invoke-LumenArcProbe Get).state.paused){throw 'Sidebar pause failed'}
-   Send-WindowClick 72 557
+   Send-ControlClick 恢复自动化
    if((Invoke-LumenArcProbe Get).state.paused){throw 'Sidebar resume failed'}
    if((Invoke-LumenArcProbe Get).cfg.plans.mode -join '' -ne '00'){throw 'Overview edited a plan'}
-   Send-WindowClick 70 176
+   Send-ControlClick nav-颜色模式
    Save-WindowImage colors
-   Send-WindowClick 745 109
+   Send-ControlClick mode-0-1
    Save-WindowImage firstFixed
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Save-WindowImage bright
-   Send-WindowClick 70 256
+   Send-ControlClick nav-待机设置
    Save-WindowImage standby
-   Send-WindowClick 70 296
+   Send-ControlClick nav-电源模式
    Save-WindowImage modes
    $v=Invoke-LumenArcProbe Get
    $null=Invoke-LumenArcProbe @{StepBrightness=@('screen-in',$v.power.discovery,$false)}
    Start-Sleep -Milliseconds 400
    if ((Invoke-LumenArcProbe Get).power.brightness[0] -ne 65){throw 'Immediate brightness missing'}
    $null=Invoke-LumenArcProbe @{Paint=@(2,$false)}
-   Send-WindowClick 70 108
+   Send-ControlClick nav-概览
    Start-Sleep -Milliseconds 900
    Save-WindowImage changes
    $events=Get-Content "$d/activity.json" -Raw | ConvertFrom-Json
@@ -906,13 +931,13 @@ try {
    if ($events.Count -ne 3 -or $brightness.Count -ne 1){throw 'Incorrect journal'}
    if ($events[0].at -lt $events[1].at -or $events[1].at -lt $events[2].at){throw 'History order'}
    if (Select-String -Path "$d/activity.json" -Pattern 'screen-in|screen-out|Users|LumenArc'){throw 'Private data in journal'}
-   Send-WindowClick 70 176
-   Send-WindowClick 745 288
+   Send-ControlClick nav-颜色模式
+   Send-ControlClick paint-0-true
    if(!(Invoke-LumenArcProbe Get).actual[0]){throw 'Immediate app color failed'}
-   Send-WindowClick 830 109
+   Send-ControlClick mode-0-2
    Save-WindowImage dual
-   Send-WindowClick 740 609
-   Send-WindowClick 70 108
+   Send-ControlClick 还原
+   Send-ControlClick nav-概览
    # Fill more than the eight visible rows, including a no-op.
    foreach($light in $true,$false,$true,$false,$true,$false,$true) {
      $null=Invoke-LumenArcProbe @{Paint=@(0,$light)}
@@ -923,9 +948,9 @@ try {
    $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](920*$scale),[int](1080*$scale),22)
    Start-Sleep -Milliseconds 800
    Save-WindowImage recent
-   Send-WindowClick 274 931
+   Send-ControlClick '查看更多（余 2 条）'
    Save-WindowImage expanded
-   Send-WindowClick 258 1008
+   Send-ControlClick 收起
    Save-WindowImage collapsed
    # The two older entries occupy the region below the original card.
    $samples=foreach($imageName in 'recent','expanded','collapsed') {
@@ -934,6 +959,18 @@ try {
      finally { $bitmap.Dispose() }
    }
    if($samples[0] -eq $samples[1] -or $samples[0] -ne $samples[2]){throw 'History expand/collapse failed'}
+   # A failed color write must surface on the page with the retry action.
+   $v=Invoke-LumenArcProbe Get
+   [IO.File]::WriteAllText("$d/fail-0",'1')
+   $null=Invoke-LumenArcProbe @{Paint=@(0,!$v.actual[0])}
+   Send-WindowKey 116
+   Send-ControlClick status
+   $null=Get-TestControl mode-0-1
+   Save-WindowImage colorErrorRoute
+   Rename-Item -LiteralPath "$d/fail-0" -NewName 'fail-0.off'
+   Send-ControlClick 重试
+   if((Invoke-LumenArcProbe Get).errors[0]){throw 'Color retry did not clear error'}
+   'PASS status opens color error and retry succeeds'
    Close-TestWindow
    'PASS recent eight, expand, collapse, same-color no-op and draft reset'
    'PASS dashboard navigation, passive readings and private activity journal'
@@ -953,21 +990,21 @@ try {
  if ($Power) {
    Start-TestWindow
    Start-Sleep -Milliseconds 550
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Save-WindowImage brightness
-   Send-WindowClick 848 155
-   Send-WindowClick 732 266
+   Send-ControlClick 启用计划
+   Send-ControlClick 统一亮度
    Save-WindowImage separateScreens
-   Send-WindowClick 70 256
+   Send-ControlClick nav-待机设置
    Save-WindowImage timeouts
-   Send-WindowClick 70 296
+   Send-ControlClick nav-电源模式
    Save-WindowImage modes
-   Send-WindowClick 848 155
-   Send-WindowClick 834 609
+   Send-ControlClick 启用计划
+   Send-ControlClick 保存本页
    $v=Invoke-LumenArcProbe Get
    if(!$v.cfg.power.enabled[2] -or $v.cfg.power.enabled[0]){throw 'Save crossed power sections'}
-   Send-WindowClick 70 216
-   Send-WindowClick 834 609
+   Send-ControlClick nav-显示参数
+   Send-ControlClick 保存本页
    $v=Invoke-LumenArcProbe Get
    if(!$v.cfg.power.enabled[0] -or $v.cfg.power.unified -or !$v.cfg.power.screens.'screen-in'){throw 'Missing independent screen draft'}
    $null=Invoke-LumenArcProbe @{RestorePower=2}
@@ -979,7 +1016,7 @@ try {
    Close-TestWindow
    Start-TestWindow
    Start-Sleep -Milliseconds 500
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
    $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](700*$scale),[int](560*$scale),22)
    Save-WindowImage compactPower
@@ -996,25 +1033,25 @@ try {
      if($v.cfg.power.screens.psobject.properties.Name.Count -ne $count){throw 'Import of display history failed'}
      Start-TestWindow
      Start-Sleep -Milliseconds 500
-     Send-WindowClick 70 216
+     Send-ControlClick nav-显示参数
      Start-Sleep -Milliseconds 750
-     Send-WindowClick 848 155
-     Send-WindowClick 834 609
+     Send-ControlClick 启用计划
+     Send-ControlClick 保存本页
      $v=Invoke-LumenArcProbe Get
      if($count -eq 16 -and (!$v.cfg.power.enabled[0] -or $v.cfg.power.screens.psobject.properties.Name.Count -ne 18)){throw 'Unable to add two connected displays'}
      if($count -eq 64 -and ($v.cfg.power.enabled[0] -or $v.cfg.power.screens.psobject.properties.Name.Count -ne 64)){throw 'Unable to disable at capacity'}
      Save-WindowImage "screen-history-$count"
      if($count -eq 64){
        # Collapse the sliders so the management controls are in view.
-       Send-WindowClick 732 315
+       Send-ControlClick 统一亮度
        Save-WindowImage offlineManagement
-       Send-WindowClick 826 490
+       Send-ControlClick 全部移除
        if((Invoke-LumenArcProbe Get).cfg.power.screens.psobject.properties.Name.Count -ne 64){throw 'Removal leaked from draft'}
-       Send-WindowClick 834 609
+       Send-ControlClick 保存本页
        $v=Invoke-LumenArcProbe Get
        if(@($v.cfg.power.screens.psobject.properties).Count -ne 64){throw 'Bulk removal without confirmation'}
        Save-WindowImage confirmBulkRemoval
-       Send-WindowClick 602 377
+       Send-ControlClick accept
        Start-Sleep -Milliseconds 450
        $v=Invoke-LumenArcProbe Get
        if(@($v.cfg.power.screens.psobject.properties).Count -ne 0){throw 'Could not clear offline history'}
@@ -1030,10 +1067,10 @@ try {
    Start-TestWindow
    Start-Sleep -Milliseconds 550
    Save-WindowImage contrastOverview
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Save-WindowImage contrastPower
    $null=Invoke-LumenArcProbe Pause
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Save-WindowImage pausedPower
    Close-TestWindow
    $null=Invoke-LumenArcProbe Resume
@@ -1045,6 +1082,14 @@ try {
    Start-TestWindow
    Start-Sleep -Milliseconds 550
    Save-WindowImage pendingRestore
+   Send-ControlClick nav-显示参数
+   Send-ControlClick 屏幕刷新率
+   Send-ControlClick nav-概览
+   Send-ControlClick status
+   $null=Get-TestControl 启用计划
+   $null=Get-TestControl 恢复原始设置
+   Save-WindowImage pendingBrightness
+   'PASS pending brightness overrides previously selected refresh tab'
    Close-TestWindow
    [IO.File]::WriteAllText("$d/mock-offline",'0')
    $null=Invoke-LumenArcProbe @{RestoreChecked=@(0,$v.power.revision[0])}
@@ -1066,7 +1111,7 @@ try {
    $v.cfg.power.enabled[1]=$true
    foreach($i in 0..2){$v.cfg.power.seconds[$i]=@(300,300,300,300)}
    $null=Invoke-LumenArcProbe @{Save=$v.cfg}
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Save-WindowImage waitingPower
    if((Invoke-LumenArcProbe Get).power.status[0][0] -notmatch '70%'){throw 'Scan did not overlap slow batch'}
    Start-Sleep -Milliseconds 2100
@@ -1078,9 +1123,15 @@ try {
    try {
      $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
      $changed=0
-     # Compare the live numeric percentage between the two step buttons.
-     foreach($x in ([int](755*$scale))..([int](800*$scale))){
-       foreach($y in ([int](548*$scale))..([int](576*$scale))){
+     # Measure the rendered percentage for the first mock monitor.
+     $x0,$y0,$width,$height=Get-TestControl brightness-0
+     $left=[int]($x0*$scale)
+     $right=[int](($x0+$width)*$scale)
+     $top=[int]($y0*$scale)
+     $bottom=[int](($y0+$height)*$scale)
+     if($left -ge $right -or $top -ge $bottom){throw 'Missing live brightness reading'}
+     foreach($x in $left..$right){
+       foreach($y in $top..$bottom){
          if($before.GetPixel($x,$y).ToArgb() -ne $after.GetPixel($x,$y).ToArgb()){$changed++}
        }
      }
@@ -1095,12 +1146,12 @@ try {
    Start-Sleep -Milliseconds 450
    Save-WindowImage firstFrame
    # Save only colors, keep an independent brightness draft across a delayed receipt.
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Start-Sleep -Milliseconds 650
-   Send-WindowClick 848 155
+   Send-ControlClick 启用计划
    Save-WindowImage independentDraft
-   Send-WindowClick 70 176
-   Send-WindowClick 745 109
+   Send-ControlClick nav-颜色模式
+   Send-ControlClick mode-0-1
    $v = Invoke-LumenArcProbe Get
    if (($v.cfg.plans.mode -join '') -ne '00') { throw 'Draft unexpectedly persisted' }
    [IO.File]::WriteAllText("$d/mock-slow-command",'1')
@@ -1113,7 +1164,7 @@ try {
      $proc.ArgumentList.Add((ConvertTo-Json -InputObject @{Save=$v.cfg} -Compress -Depth 10))
      $pending = [Diagnostics.Process]::Start($proc)
      Start-Sleep -Milliseconds 120
-     Send-WindowClick 835 609
+     Send-ControlClick 保存计划
      if (!$pending.WaitForExit(5500) -or $pending.ExitCode -notin 0,2) { throw 'Queue setup failed' }
      # Allow two five-second polls, since the first may see a busy window.
      Start-Sleep -Milliseconds 7000
@@ -1125,10 +1176,10 @@ try {
        throw 'Expected both the save and its first receipt query to time out'
    }
    Save-WindowImage confirmed
-   Send-WindowClick 70 216
+   Send-ControlClick nav-显示参数
    Start-Sleep -Milliseconds 700
    Save-WindowImage draft
-   Send-WindowClick 835 609
+   Send-ControlClick 保存本页
    $v = Invoke-LumenArcProbe Get
    if (($v.cfg.plans.mode -join '') -ne '10' -or !$v.cfg.power.enabled[0]) { throw 'Lost confirmed mode or unrelated draft' }
    'PASS first frame, delayed plan confirmation and independent brightness draft'
@@ -1137,9 +1188,9 @@ try {
    # checked with ClipboardItem in the Rust tests.
    [IO.File]::WriteAllText("$d/mock-permission",'1')
    [IO.File]::WriteAllText("$d/mock-position",'[44.5,123.1]')
-   Send-WindowClick 70 410
-   Send-WindowClick 320 256
-   Send-WindowClick 292 435
+   Send-ControlClick nav-位置
+   Send-ControlClick '使用 Windows 定位'
+   Send-ControlClick 纬度 0.25
    foreach ($key in 51,49,9,49,50,49) { Send-WindowKey $key }
    Start-Sleep -Milliseconds 3300
    $v = Invoke-LumenArcProbe Get
@@ -1151,7 +1202,7 @@ try {
    }
    'PASS coordinate edits alone cancel stale authorization without losing the draft'
    # A new snapshot must refresh untouched controls, including those on hidden pages.
-   Send-WindowClick 70 176
+   Send-ControlClick nav-颜色模式
    $fresh=$v.cfg
    $fresh.plans[0].mode=0
    $fresh.manual=@(35,110)
@@ -1160,9 +1211,9 @@ try {
    Send-WindowKey 116
    Start-Sleep -Milliseconds 800
    Save-WindowImage synchronizedColors
-   Send-WindowClick 835 609
+   Send-ControlClick 保存计划
    if ((Invoke-LumenArcProbe Get).cfg.plans[0].mode -ne 0) {throw 'Clean panel replayed the previous plan'}
-   Send-WindowClick 70 410
+   Send-ControlClick nav-位置
    Save-WindowImage synchronizedCoordinates
    Close-TestWindow
    'PASS changed snapshot updates clean color and coordinate controls'
@@ -1176,9 +1227,9 @@ try {
    try {
      Start-TestWindow -Tray
      Start-Sleep -Milliseconds 850
-     Send-WindowClick 74 450
+     Send-ControlClick nav-诊断
      Save-WindowImage uiSampleError
-     Send-WindowClick 822 109
+     Send-ControlClick 导出诊断
      Register-LumenArcTestArtifact $file
      $report = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
      if ($report.host_sample_error -ne $false -or !$report.ui_sample_error -or !$report.sample_error) {
@@ -1191,8 +1242,8 @@ try {
    [IO.File]::Move($file, "$d/failed-report.json")
    Start-TestWindow -Tray
    Start-Sleep -Milliseconds 850
-   Send-WindowClick 74 450
-   Send-WindowClick 822 109
+   Send-ControlClick nav-诊断
+   Send-ControlClick 导出诊断
    Register-LumenArcTestArtifact $file
    $report = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
    if ($report.sample_error -ne $false -or $report.host_sample_error -ne $false -or
@@ -1210,22 +1261,20 @@ try {
    foreach ($mode in 'button','poll') {
      Start-TestWindow -Tray
      Start-Sleep -Milliseconds 500
-     Send-WindowClick 70 410
-     Send-WindowClick 292 511
+     Send-ControlClick nav-位置
+     Send-ControlClick 纬度 0.25
      $latitude = if ($mode -eq 'button') {31} else {32}
      foreach ($digit in "$latitude".ToCharArray()) { Send-WindowKey ([int]$digit) }
      Send-WindowKey 9
      foreach ($digit in '121'.ToCharArray()) { Send-WindowKey ([int]$digit) }
      Save-WindowImage "offline-$mode"
      if ($mode -eq 'button') {
-       Send-WindowClick 825 104
+       Send-ControlClick 重新连接
        Start-Sleep -Milliseconds 500
      } else { Start-Sleep -Milliseconds 5400 }
      Save-WindowImage "online-$mode"
-     $yGeo = if ($mode -eq 'button') { 256 } else { 275 }
-     $yApply = if ($mode -eq 'button') { 506 } else { 525 }
-     Send-WindowClick 320 $yGeo
-     Send-WindowClick 289 $yApply
+     Send-ControlClick '使用 Windows 定位'
+     Send-ControlClick 使用手动坐标
      Start-Sleep -Milliseconds 3250
      $v = Invoke-LumenArcProbe Get
      if ($v.cfg.manual[0] -ne $latitude -or $v.cfg.manual[1] -ne 121 -or $v.state.geo) {
@@ -1234,14 +1283,14 @@ try {
      "PASS B2 $mode reconnect and B1 manual coordinates supersede pending permission"
      if ($mode -eq 'button') { Close-TestWindow }
    }
-   Send-WindowClick 320 275
-   Send-WindowClick 458 275
+   Send-ControlClick '使用 Windows 定位'
+   Send-ControlClick 清除缓存
    Start-Sleep -Milliseconds 3250
    $v = Invoke-LumenArcProbe Get
    if ($v.state.geo -or $v.state.cache -or $v.cfg.manual[0] -ne 32 -or $v.state.status -ne '缓存已清除') {
        throw 'Stale permission after clear'
    }
-   Send-WindowClick 320 275
+   Send-ControlClick '使用 Windows 定位'
    # Permission and the location worker finish asynchronously.
    $deadline = [datetime]::UtcNow.AddSeconds(8)
    do {
@@ -1256,8 +1305,8 @@ try {
  Start-TestWindow -Tray
  Save-WindowImage overview
  if($Reconnect){
-   Send-WindowClick 70 410
-   Send-WindowClick 292 435
+   Send-ControlClick nav-位置
+   Send-ControlClick 纬度 0.25
    Send-WindowKey 51
    Send-WindowKey 49
    Send-WindowKey 9
@@ -1272,7 +1321,7 @@ try {
    if(!$hostProcess.WaitForExit(3000)){throw 'Simulated host loss failed'}
    Start-Sleep -Milliseconds 7700
    Save-WindowImage disconnected
-   Send-WindowClick 825 104
+   Send-ControlClick 重新连接
    Start-Sleep -Milliseconds 950
    $hwnd=[LumenArcWindow]::FindWindow("LumenArc.Host.$tag","LumenArc.Host.$tag")
    $owner=0
@@ -1280,7 +1329,7 @@ try {
    if(!$owner -or (Get-Process -Id $owner).Path -ne $exe){throw 'Reconnect failed'}
    $hostProcess=Get-Process -Id $owner
    Save-WindowImage reconnected
-   Send-WindowClick 289 506
+   Send-ControlClick 使用手动坐标
    $v=Invoke-LumenArcProbe Get
    if($v.cfg.manual[0] -ne 31 -or $v.cfg.manual[1] -ne 121){throw 'Draft after host loss'}
    Test-TrayHost
@@ -1290,65 +1339,53 @@ try {
    return
  }
  if($Support){
-   Send-WindowClick 74 450
+   Send-ControlClick nav-诊断
    Save-WindowImage diagnostics
    [IO.File]::AppendAllText("$d/ui.jsonl","{bad-line-private-coordinate`n")
-   Send-WindowClick 822 109
+   Send-ControlClick 导出诊断
    $file="$d/LumenArc-diagnostics.json"
    Register-LumenArcTestArtifact $file
    $raw=Get-Content $file -Raw
    $report=$raw|ConvertFrom-Json
    if(!$report.'host.jsonl'.Count -or !$report.'ui.jsonl'.Count -or $report.skipped_rows -ne 1 -or $raw -match 'bad-line|manual|cache|latitude|longitude'){throw 'Unsafe diagnostic export'}
-   if($report.version -ne '0.1.3' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
+   if($report.version -ne '0.1.4' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
    $summary=& "$PSScriptRoot/../report.ps1" -Path $file -Details
    if(@($summary|Where-Object Process -in 'host','ui').Count -lt 4){throw 'Incomplete offline report'}
-   'PASS mixed 0.6.1, 0.7.0 and 0.1.3 diagnostic export and offline analysis'
-   Send-WindowClick 849 372
+   'PASS mixed 0.6.1, 0.7.0 and 0.1.4 diagnostic export and offline analysis'
+   Send-ControlClick sampling
    if((Invoke-LumenArcProbe Get).cfg.sampling){throw 'Pause sampling'}
    Save-WindowImage disabled
-   Send-WindowClick 715 109
+   Send-ControlClick 清除采样
    Save-WindowImage confirmClear
    Send-WindowKey 27
    if ($ui.WaitForExit(600)) {throw 'Escape closed settings together with the confirmation'}
    Test-LumenArcWindow
    if (!(Get-ChildItem "$d/*.jsonl")) {throw 'Escape cleared samples'}
-   Send-WindowClick 715 109
+   Send-ControlClick 清除采样
    Save-WindowImage confirmClearAgain
-   Send-WindowClick 600 375
+   Send-ControlClick accept
    if((Get-ChildItem "$d/*.jsonl") -or @(Get-ChildItem "$legacy/*.jsonl").Count -ne 2){throw 'Clear sampling'}
-   Send-WindowClick 849 372
+   Send-ControlClick sampling
    if(!(Invoke-LumenArcProbe Get).cfg.sampling){throw 'Resume sampling'}
    if((Test-Path "$d/host.previous.jsonl") -or (Test-Path "$d/ui.previous.jsonl")){throw 'History resurfaced'}
    "PASS export, sample privacy, pause, clear and resume"
-   Send-WindowClick 75 608
+   Send-ControlClick nav-设置
    Save-WindowImage preferences
    $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
    $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](920*$scale),[int](640*$scale),20)
    Start-Sleep -Milliseconds 240
    [IO.File]::WriteAllText("$d/previous.log","上次运行")
    [IO.File]::AppendAllText("$d/lumenarc.log","当前运行`n")
-   for($i=0;$i -lt 16;$i++){
-     Test-LumenArcWindow
-     $null=[LumenArcWindow]::PostMessage($window,522,(-120 -shl 16),((500 -shl 16) -bor 670))
-     Start-Sleep -Milliseconds 25
-   }
    Save-WindowImage exportLogs
-   $client=New-Object LumenArcWindow+Rect
-   $null=[LumenArcWindow]::GetClientRect($window,[ref]$client)
-   Send-WindowClick 425 ($client.height/$scale-53)
+   Send-ControlClick 导出日志
    $logs=@(Get-ChildItem "$d/LumenArc-*.log")
    if($logs.Count -ne 1){throw 'Missing log export'}
    Register-LumenArcTestArtifact $logs[0].FullName
    $content=[IO.File]::ReadAllText($logs[0].FullName)
    if(!$content.StartsWith("上次运行`n") -or !$content.Contains("当前运行") -or $content.Contains('bad-line-private-coordinate')){throw 'Unexpected log content'}
    'PASS runtime log export'
-   for($i=0;$i -lt 16;$i++){
-     Test-LumenArcWindow
-     $null=[LumenArcWindow]::PostMessage($window,522,(120 -shl 16),((500 -shl 16) -bor 670))
-     Start-Sleep -Milliseconds 25
-   }
-   Start-Sleep -Milliseconds 400
-   Send-WindowClick 285 346
+   Start-Sleep -Milliseconds 200
+   Send-ControlClick 导出配置
    if(!(Test-Path "$d/LumenArc-backup.toml")){throw 'Export configuration'}
    if(Select-String -Path "$d/LumenArc-backup.toml" -Quiet -Pattern 'tray_only'){throw 'Obsolete field exported'}
    $v=Invoke-LumenArcProbe Get
@@ -1359,10 +1396,10 @@ try {
    Test-TrayHost
    Start-TestWindow
    Start-Sleep -Milliseconds 400
-   Send-WindowClick 75 608
-   Send-WindowClick 399 346
+   Send-ControlClick nav-设置
+   Send-ControlClick 导入配置
    Save-WindowImage import
-   Send-WindowClick 600 385
+   Send-ControlClick accept
    if((Invoke-LumenArcProbe Get).cfg.appearance -ne 0 -or !(Test-Path "$d/before-import.toml")){throw 'Import configuration'}
    Close-TestWindow
    Test-TrayHost
@@ -1390,26 +1427,25 @@ try {
  "PASS external status refresh"
  $dup=Start-Process $exe -ArgumentList '--settings' -WindowStyle Hidden -PassThru
  if(!$dup.WaitForExit(3000)){throw 'Duplicate UI'}
- Send-WindowKey 9; Send-WindowKey 13
+ Send-ControlClick nav-颜色模式
  Save-WindowImage schedule
- 1..5|ForEach-Object {Send-WindowKey 9}; Send-WindowKey 13
+ Send-ControlClick nav-位置
  Save-WindowImage location
- 1..6|ForEach-Object {Send-WindowKey 9}
+ Send-ControlClick 纬度 0.25
  foreach($key in 189,51,51,190,56,55,9,49,53,49,190,50,49,9,13){Send-WindowKey $key}
  Save-WindowImage coordinates
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.manual[0] -ne -33.87 -or $v.cfg.manual[1] -ne 151.21){throw 'Coordinates input'}
- Send-WindowClick 528 454
- Send-WindowClick 292 454
+ Send-ControlClick 纬度 0.95
+ Send-ControlClick 纬度 0.25
  Send-WindowKey 57; Send-WindowKey 49
- Send-WindowClick 289 525
+ Send-ControlClick 使用手动坐标
  Save-WindowImage invalidLatitude
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.manual[0] -ne -33.87){throw 'Invalid latitude saved'}
- Send-WindowClick 88 608
+ Send-ControlClick nav-设置
  Save-WindowImage settings
- 1..3|ForEach-Object {Send-WindowKey 9}
- Send-WindowKey 13
+ Send-ControlClick theme-2
  Save-WindowImage dark
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.appearance -ne 2){throw 'Appearance save'}
@@ -1418,57 +1454,55 @@ try {
  Save-WindowImage unsaved
  Send-WindowKey 27
  Save-WindowImage cancelled
- Send-WindowClick 70 410
+ Send-ControlClick nav-位置
  Save-WindowImage draftAfterCancel
- Send-WindowClick 528 454
- Send-WindowClick 292 454
+ Send-ControlClick 纬度 0.95
+ Send-ControlClick 纬度 0.25
  Send-WindowKey 51
  Send-WindowKey 49
  Save-WindowImage amended
- Send-WindowClick 289 525
+ Send-ControlClick 使用手动坐标
  Save-WindowImage submitted
  if((Invoke-LumenArcProbe Get).cfg.manual[0] -ne 31){throw 'Cancel close lost draft'}
  Close-TestWindow
  if($hostProcess.HasExited){throw 'Host exited with UI'}
  Start-TestWindow -Tray
  Save-WindowImage reopened
- # Existing keyboard traversal, then direct HH:mm editing using GPUI Kit.
- Send-WindowKey 9; Send-WindowKey 13
- 1..10 | ForEach-Object {Send-WindowKey 9}
- Send-WindowKey 13
+ # Exercise direct keyboard entry, then save through the real buttons.
+ Send-ControlClick nav-颜色模式
+ Send-ControlClick mode-0-1
  Save-WindowImage fixedPlan
- foreach($key in 9,9,48,55,48,49){Send-WindowKey $key}
+ Send-ControlClick time-0 0.15
+ foreach($key in 48,55,48,49){Send-WindowKey $key}
  Save-WindowImage timeEdited
- 1..10 |ForEach-Object {Send-WindowKey 9}
- Send-WindowKey 13
+ Send-ControlClick mode-1-2
  Save-WindowImage solar
- 1..8|ForEach-Object {Send-WindowKey 9}
- Send-WindowKey 13
+ Send-ControlClick 保存计划
  Save-WindowImage saved
  $v=Invoke-LumenArcProbe Get
  if(($v.cfg.plans.mode -join '') -ne '12' -or $v.cfg.plans[0].times[0] -ne 421){throw 'Plan editing'}
- Send-WindowClick 852 168
+ Send-ControlClick time-0 0.89
  Save-WindowImage popup
- Send-WindowClick 755 367
+ Send-ControlClick digit-0-0-8
  Save-WindowImage hour
- Send-WindowClick 840 367
+ Send-ControlClick digit-0-1-3
  Save-WindowImage picked
- Send-WindowClick 812 425
+ Send-ControlClick 系统日出偏移 0.9 0.25
  Save-WindowImage offset
- Send-WindowClick 835 609
+ Send-ControlClick 保存计划
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.plans[1].offsets[0] -ne 1){throw 'Mouse step'}
  if($v.cfg.plans[0].times[0] -ne 483){throw "Picker expected 08:03, got $($v.cfg.plans[0].times[0]) minutes"}
  "PASS picker and offset step"
- Send-WindowClick 755 168
+ Send-ControlClick time-0 0.15
  foreach($key in 49,57,48,48){Send-WindowKey $key}
  Save-WindowImage conflict
- Send-WindowClick 835 609
+ Send-ControlClick 保存计划
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.plans[0].times[0] -ne 483){throw 'Conflicting time saved'}
- Send-WindowClick 744 609
+ Send-ControlClick 还原
  Save-WindowImage reset
- Send-WindowClick 835 609
+ Send-ControlClick 保存计划
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.plans[0].times[0] -ne 483){throw 'Draft restore'}
  "PASS coordinate and plan validation, restore"
@@ -1480,7 +1514,7 @@ try {
  $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
  $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](700*$scale),[int](560*$scale),22)
  Save-WindowImage narrow
- Send-WindowKey 9; Send-WindowKey 13
+ Send-ControlClick nav-颜色模式
  Save-WindowImage narrowPlan
  Test-LumenArcWindow
  # End only this test's GPUI child to simulate an abnormal exit.
@@ -1493,20 +1527,20 @@ try {
  # Visit location before schedule on a fresh process. Keep both drafts
  # alive while crossing pages, then verify the saved values via the host.
  Start-Sleep -Milliseconds 420
- Send-WindowClick 70 410
+ Send-ControlClick nav-位置
  Save-WindowImage locationFirst
- Send-WindowClick 528 454
- Send-WindowClick 292 454
+ Send-ControlClick 纬度 0.95
+ Send-ControlClick 纬度 0.25
  Send-WindowKey 51
  Send-WindowKey 50
- Send-WindowClick 70 176
- Send-WindowClick 812 425
- Send-WindowClick 70 410
- Send-WindowClick 289 525
+ Send-ControlClick nav-颜色模式
+ Send-ControlClick 系统日出偏移 0.9 0.25
+ Send-ControlClick nav-位置
+ Send-ControlClick 使用手动坐标
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.manual[0] -ne 32 -or $v.cfg.manual[1] -ne 151.21){throw 'Lost coordinate draft'}
- Send-WindowClick 70 176
- Send-WindowClick 835 609
+ Send-ControlClick nav-颜色模式
+ Send-ControlClick 保存计划
  $v=Invoke-LumenArcProbe Get
  if($v.cfg.plans[1].offsets[0] -ne 2 -or $v.cfg.manual[0] -ne 32){throw 'Lost plan draft'}
  "PASS location-first lazy initialization and independent drafts"
