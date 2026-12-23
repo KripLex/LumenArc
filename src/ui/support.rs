@@ -346,22 +346,21 @@ impl Panel {
         } else {
             ("后台已连接", p.success_soft, p.success)
         };
-        let mut actions = row().gap(px(8.)).child(self.btn_styled(
-            "刷新状态",
-            Action::Connect,
-            if self.connected {
-                ButtonStyle::Standard
-            } else {
-                ButtonStyle::Primary
-            },
-            false,
-            false,
-            cx,
-        ));
-        if !v.cfg.sampling {
-            actions = actions.child(self.danger_btn("清除采样", Action::Erase, cx))
-        }
-        actions = actions.child(self.btn("导出诊断", Action::Transfer(Transfer::Report), cx));
+        let actions = row()
+            .gap(px(8.))
+            .child(self.btn_styled(
+                "刷新状态",
+                Action::Connect,
+                if self.connected {
+                    ButtonStyle::Standard
+                } else {
+                    ButtonStyle::Primary
+                },
+                false,
+                false,
+                cx,
+            ))
+            .child(self.btn("导出诊断", Action::Transfer(Transfer::Report), cx));
         let health_pill = |label: &'static str, ok: bool| {
             let (bg, fg) = if ok {
                 (p.success_soft, p.success)
@@ -386,7 +385,6 @@ impl Panel {
         };
         let mut health_row = row()
             .gap(px(8.))
-            .child(p.muted_badge(format!("启动于 {}", time(Some(v.started), true))))
             .child(health_pill(
                 if v.watching {
                     "颜色监听正常"
@@ -455,7 +453,14 @@ impl Panel {
             p.card()
                 .child(
                     section_header()
-                        .child(p.heading_tinted('\u{e9d9}', status, icon_bg, icon_fg))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(p.heading_tinted('\u{e9d9}', status, icon_bg, icon_fg))
+                                .child(
+                                    p.soft_pill(format!("启动于 {}", time(Some(v.started), true))),
+                                ),
+                        )
                         .child(actions),
                 )
                 .child(health_row),
@@ -563,12 +568,26 @@ impl Panel {
             format!("{source}采样写入失败，请检查目录权限")
         } else if v.cfg.sampling {
             format!(
-                "每 5 分钟及关键事件采样，最近一次 {}",
+                "每 5 分钟及关键事件采样 · 最近 {} · 本机轮换约 2 MiB，不含坐标",
                 time(v.last_sample, true)
             )
         } else {
-            "已暂停记录，可清除本机样本。".into()
+            "已暂停采样 · 本机样本不含坐标，不会自动上传。".into()
         };
+        let mut sample_controls = row().gap(px(8.));
+        if !v.cfg.sampling {
+            sample_controls = sample_controls.child(self.danger_btn("清除采样", Action::Erase, cx));
+        }
+        sample_controls = sample_controls.child(self.toggle_btn(
+            if v.cfg.sampling {
+                "已开启"
+            } else {
+                "已关闭"
+            },
+            Action::Sampling,
+            v.cfg.sampling,
+            cx,
+        ));
         body.child(
             p.card()
                 .gap(px(10.))
@@ -580,16 +599,7 @@ impl Panel {
                             p.accent_soft,
                             p.accent,
                         ))
-                        .child(self.toggle_btn(
-                            if v.cfg.sampling {
-                                "已开启"
-                            } else {
-                                "已关闭"
-                            },
-                            Action::Sampling,
-                            v.cfg.sampling,
-                            cx,
-                        )),
+                        .child(sample_controls),
                 )
                 .when_some(v.sample.filter(|_| v.cfg.sampling), |card, sample| {
                     let n = |count: Option<u32>| {
@@ -638,8 +648,7 @@ impl Panel {
                 .child(
                     p.hint(label)
                         .when(sample_err, |d| d.text_color(rgb(p.danger))),
-                )
-                .child(p.hint("本机轮换保留约 2 MiB，诊断不含坐标，不会自动上传。")),
+                ),
         )
     }
     pub(super) fn transfer(&mut self, op: Transfer, cx: &mut Context<Self>) {

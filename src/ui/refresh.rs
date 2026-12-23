@@ -187,6 +187,19 @@ impl Panel {
         let pos = self.v.cfg.pos(&self.v.state);
         let active_ac = self.v.display.ac.or(self.v.power.ac);
         let now = ZonedDateTime::now();
+        let has_unverified = v
+            .monitors
+            .iter()
+            .any(|m| m.options.iter().any(|opt| !m.verified.contains(opt)));
+        if has_unverified {
+            body = body.child(
+                p.hint(format!(
+                    "带 ✓ 为已验证档位；首次试用新档位时，{} 秒内未确认将自动回退。",
+                    self.v.safety.seconds
+                ))
+                .text_size(px(12.5)),
+            );
+        }
         for (monitor_idx, m) in v.monitors.iter().enumerate() {
             let key = &m.key;
             let draft = self.rate_drafts.get(key);
@@ -208,11 +221,45 @@ impl Panel {
             } else {
                 p.muted_badge("手动")
             };
-            let mut card = p.card().gap(px(12.)).child(
+            let mut header_right = row().gap(px(6.));
+            if m.held {
+                header_right = header_right.child(
+                    self.named_btn("恢复计划", send(Rate::Resume(key.clone())), cx)
+                        .h(px(26.))
+                        .px(px(9.))
+                        .text_size(px(12.)),
+                );
+            }
+            if let Some(orig) = m.original {
+                header_right = header_right.child(
+                    self.named_btn(
+                        format!("恢复 {}", hz(orig)),
+                        Action::Review(
+                            format!(
+                                "将 {} 从 {} 恢复到 {}，并停用该屏幕的刷新率计划。",
+                                m.label,
+                                hz(m.mhz),
+                                hz(orig)
+                            ),
+                            Cmd::Display(Rate::RestoreChecked(key.clone(), m.mhz, orig)),
+                        ),
+                        cx,
+                    )
+                    .h(px(26.))
+                    .px(px(9.))
+                    .text_size(px(12.)),
+                );
+            }
+            header_right = header_right.child(
+                p.badge(p.accent_soft, p.accent, hz(m.mhz))
+                    .font_family("Segoe UI")
+                    .font_weight(FontWeight::SEMIBOLD),
+            );
+            let mut card = p.card().gap(px(10.)).child(
                 section_header()
                     .child(
                         row()
-                            .gap(px(9.))
+                            .gap(px(8.))
                             .child(p.icon_badge('\u{e7f4}', p.accent_soft, p.accent))
                             .child(
                                 div()
@@ -222,19 +269,20 @@ impl Panel {
                             )
                             .child(state_badge)
                             .when(card_dirty, |r| {
-                                r.child(self.undo_btn(
-                                    "撤销此项",
-                                    Action::RateDraft(key.clone(), None),
-                                    true,
-                                    cx,
-                                ))
+                                r.child(
+                                    self.undo_btn(
+                                        "撤销此项",
+                                        Action::RateDraft(key.clone(), None),
+                                        true,
+                                        cx,
+                                    )
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .text_size(px(12.)),
+                                )
                             }),
                     )
-                    .child(
-                        p.badge(p.accent_soft, p.accent, hz(m.mhz))
-                            .font_family("Segoe UI")
-                            .font_weight(FontWeight::SEMIBOLD),
-                    ),
+                    .child(header_right),
             );
             if !m.reason.is_empty() {
                 let mut notice = p.banner(StatusTone::Warn, '\u{e7ba}', m.reason.clone());
@@ -261,46 +309,7 @@ impl Panel {
                 }
                 card = card.child(fault_banner);
             }
-            // Immediate manual adjustment block.
-            let mut manual_head = row().justify_between().gap(px(8.)).child(
-                div()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_size(px(13.5))
-                    .text_color(rgb(p.ink))
-                    .child("立即调整"),
-            );
-            if m.original.is_some() || m.held {
-                let mut quick = row().gap(px(6.));
-                if m.held {
-                    quick = quick.child(
-                        self.named_btn("恢复计划", send(Rate::Resume(key.clone())), cx)
-                            .h(px(26.))
-                            .px(px(9.))
-                            .text_size(px(12.5)),
-                    );
-                }
-                if let Some(orig) = m.original {
-                    quick = quick.child(
-                        self.named_btn(
-                            format!("恢复原值 {}", hz(orig)),
-                            Action::Review(
-                                format!(
-                                    "将 {} 从 {} 恢复到 {}，并停用该屏幕的刷新率计划。",
-                                    m.label,
-                                    hz(m.mhz),
-                                    hz(orig)
-                                ),
-                                Cmd::Display(Rate::RestoreChecked(key.clone(), m.mhz, orig)),
-                            ),
-                            cx,
-                        )
-                        .h(px(26.))
-                        .px(px(9.))
-                        .text_size(px(12.5)),
-                    );
-                }
-                manual_head = manual_head.child(quick);
-            }
+            // Immediate manual adjustment row (flat, single-line).
             let mut rate_group = p.group();
             for &value in &m.options {
                 let label = if m.verified.contains(&value) {
@@ -318,15 +327,18 @@ impl Panel {
                     .font_family("Segoe UI"),
                 );
             }
-            card = card.child(
-                p.inset_panel()
+            card = card.child(p.rule()).child(
+                row()
+                    .justify_between()
                     .gap(px(8.))
-                    .child(manual_head)
-                    .child(row().child(rate_group))
-                    .child(p.hint(format!(
-                        "带 ✓ 的档位可直接切换或加入计划；首次试用新档位时，{} 秒内未确认将自动回退。",
-                        self.v.safety.seconds
-                    ))),
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(13.5))
+                            .text_color(rgb(p.ink))
+                            .child("立即调整"),
+                    )
+                    .child(rate_group),
             );
             // Automated schedule mode header.
             let mut modes = p.group();
@@ -579,9 +591,9 @@ impl Panel {
         } else if !message.is_empty() {
             message
         } else if dirty {
-            "本页有未保存的更改"
+            "有未保存的更改"
         } else {
-            "本页已保存"
+            "已保存"
         };
         let text_tone = if (invalid && !needs_location) || msg_error {
             Some(p.danger)

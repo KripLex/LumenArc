@@ -433,10 +433,10 @@ impl Panel {
                 .child(p.heading_tinted('\u{e9d9}', "当前状态", p.accent_soft, p.accent))
                 .child(
                     row()
-                        .gap(px(10.))
+                        .gap(px(8.))
                         .when_some(common, |d, t| {
                             d.child(
-                                p.hint(format!("电源读数 {}", time(Some(t), false)))
+                                p.hint(format!("更新于 {}", time(Some(t), false)))
                                     .text_size(px(12.)),
                             )
                         })
@@ -549,18 +549,32 @@ impl Panel {
         };
         let mut colors = metrics();
         for (i, name) in ["应用", "Windows"].iter().enumerate() {
-            let unknown = v.color_reading(i).is_none();
-            let value = if unknown {
-                "未知"
-            } else if v.actual[i] {
-                "浅色"
-            } else {
-                "深色"
+            let reading = v.color_reading(i);
+            let value = match reading {
+                None => div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(p.danger))
+                    .child("未知"),
+                Some(light) => {
+                    let (sym, tint, label) = if light {
+                        ('\u{e706}', p.amber, "浅色")
+                    } else {
+                        ('\u{e708}', p.night, "深色")
+                    };
+                    row()
+                        .gap(px(4.))
+                        .child(div().text_color(rgb(tint)).child(glyph(sym, 12.)))
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.ink))
+                                .child(label),
+                        )
+                }
             };
-            colors = colors.child(
-                p.readout(name, value)
-                    .when(unknown, |d| d.text_color(rgb(p.danger))),
-            );
+            colors = colors.child(row().gap(px(6.)).child(p.hint(*name)).child(value));
         }
         card = card.child(entry(
             Page::Colors,
@@ -744,22 +758,33 @@ impl Panel {
         } else {
             format!("{} / {} 条", filtered.len(), rows.len())
         };
+        let active_categories = visible_activity_categories(rows, self.activity_filter);
         let mut head = section_header().child(
             row()
                 .gap(px(8.))
                 .child(p.heading_tinted('\u{e81c}', "自动化记录", p.accent_soft, p.accent))
-                .child(p.muted_badge(count_label)),
+                .child(p.soft_pill(count_label)),
         );
-        if !rows.is_empty() {
-            let mut filter_bar = p.group();
-            for (cat, label) in [
-                (0u8, "全部"),
-                (1, "颜色"),
-                (2, "亮度"),
-                (3, "待机"),
-                (4, "电源"),
-                (5, "刷新率"),
-            ] {
+        if active_categories.len() >= 2 || self.activity_filter != 0 {
+            let mut filter_bar = p.group().child(
+                self.segment_btn(
+                    "全部",
+                    Action::ActivityFilter(0),
+                    self.activity_filter == 0,
+                    cx,
+                )
+                .h(px(24.))
+                .px(px(if self.compact { 7. } else { 9. }))
+                .text_size(px(12.)),
+            );
+            for cat in active_categories {
+                let label = match cat {
+                    1 => "颜色",
+                    2 => "亮度",
+                    3 => "待机",
+                    4 => "电源",
+                    _ => "刷新率",
+                };
                 filter_bar = filter_bar.child(
                     self.segment_btn(
                         label,
@@ -822,7 +847,7 @@ impl Panel {
                     Source::Resume | Source::Restore => {
                         p.badge(p.success_soft, p.success, entry.source.label())
                     }
-                    _ => p.muted_badge(entry.source.label()),
+                    _ => p.soft_pill(entry.source.label()),
                 }
             };
             let (label, before, after) = entry.parts();
@@ -891,8 +916,12 @@ impl Panel {
         if filtered.len() > 8 {
             let mut more = row().gap(px(8.)).pt(px(2.));
             if filtered.len() > self.history_limit {
-                more =
-                    more.child(self.btn("查看更多", Action::History(self.history_limit + 24), cx))
+                let remain = filtered.len() - self.history_limit;
+                more = more.child(self.named_btn(
+                    format!("查看更多（余 {remain} 条）"),
+                    Action::History(self.history_limit + 24),
+                    cx,
+                ))
             }
             if self.history_limit > 8 {
                 more = more.child(self.btn("收起", Action::History(8), cx))
@@ -903,20 +932,20 @@ impl Panel {
     }
     pub(super) fn power_source_badge(&self, p: Palette) -> Div {
         let (icon, text, bg, fg) = match self.v.power.ac.or(self.v.display.ac) {
-            Some(true) => ('\u{e945}', "当前供电 · 插电", p.accent_soft, p.accent),
-            Some(false) => ('\u{e850}', "当前供电 · 使用电池", p.amber_soft, p.amber),
-            None => ('\u{e945}', "供电状态未知", p.night_soft, p.muted),
+            Some(true) => ('\u{e945}', "插电", p.accent_soft, p.accent),
+            Some(false) => ('\u{e850}', "使用电池", p.amber_soft, p.amber),
+            None => ('\u{e945}', "供电未知", p.night_soft, p.muted),
         };
         row()
             .flex_none()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(4.))
+            .gap(px(5.))
+            .px(px(9.))
+            .py(px(3.5))
             .rounded_full()
             .bg(rgba(bg))
             .border_1()
             .border_color(rgba((fg << 8) | if p.is_dark { 0x36 } else { 0x24 }))
-            .child(div().text_color(rgb(fg)).child(glyph(icon, 13.)))
+            .child(div().text_color(rgb(fg)).child(glyph(icon, 12.5)))
             .child(
                 div()
                     .text_size(px(12.))
@@ -948,35 +977,42 @@ impl Panel {
                 self.btn(text, Action::Power(edit), cx)
             }
         };
-        let mut top_right = row().gap(px(8.)).child(self.power_source_badge(p));
-        if g == 0 {
-            top_right = top_right.child(
-                self.btn("重新检测", Action::Send(Cmd::ScanPower), cx)
-                    .h(px(28.))
-                    .px(px(10.)),
-            );
-        }
+        let top_right = row().gap(px(8.)).child(self.power_source_badge(p)).child(
+            self.btn("重新检测", Action::Send(Cmd::ScanPower), cx)
+                .h(px(28.))
+                .px(px(10.)),
+        );
         body = body.child(
             row()
-                .min_h(px(36.))
+                .min_h(px(34.))
                 .justify_between()
                 .child(match g {
                     0 => self.display_tabs(p, cx),
-                    1 => p.hint("设置屏幕关闭、睡眠和休眠的等待时间"),
-                    _ => p.hint("设置插电与使用电池时的电源偏好"),
+                    1 => p.hint("按时段和供电状态管理关屏、睡眠与休眠"),
+                    _ => p.hint("按时段和供电状态管理 Windows 电源偏好"),
                 })
                 .child(top_right),
         );
         let (sec_icon, sec_bg, sec_fg) = section_theme(g, p);
         let plan_title = ["亮度计划", "待机计划", "电源模式计划"][g];
-        let mut card = p.card().child(
-            section_header()
-                .child(p.heading_tinted(sec_icon, plan_title, sec_bg, sec_fg))
-                .child(button("启用计划", Edit::Enable, d.enabled[g], cx)),
-        );
-        if !d.enabled[g] {
-            card = card.child(p.hint("可先编辑规则。开启计划并保存后，系统将按规则自动切换。"));
+        let mut plan_head_left = row()
+            .gap(px(8.))
+            .child(p.heading_tinted(sec_icon, plan_title, sec_bg, sec_fg));
+        if self.v.cfg.power.enabled[g] && !self.v.state.paused && status.next[g].is_some() {
+            plan_head_left =
+                plan_head_left.child(p.soft_pill(format!("下次 {}", time(status.next[g], true))));
+        } else if !d.enabled[g] {
+            plan_head_left = plan_head_left.child(p.soft_pill("未启用"));
         }
+        let mut card =
+            p.card()
+                .gap(px(10.))
+                .child(section_header().child(plan_head_left).child(button(
+                    "启用计划",
+                    Edit::Enable,
+                    d.enabled[g],
+                    cx,
+                )));
         let invalid = plan.mode == 1 && plan.times[0] == plan.times[1];
         let offset_error = plan.mode == 2
             && (0..2).any(|j| offset(&e.offsets[&(g, j)].read(cx).value()).is_none());
@@ -1152,6 +1188,7 @@ impl Panel {
         let dc_bad = g == 1 && e.source_invalid(&status.unavailable, 1, cx);
         let ac_dirty = self.supply_dirty(g, 0);
         let dc_dirty = self.supply_dirty(g, 1);
+        let can_copy = supplies_differ(d, g, &status.unavailable, &status.screens);
         let copy_label = if e.source[g] == 0 {
             "复制到电池"
         } else {
@@ -1161,12 +1198,14 @@ impl Panel {
         if g == 0 {
             right_tools = right_tools.child(button("统一亮度", Edit::Unify, d.unified, cx));
         }
-        right_tools = right_tools.child(
-            button(copy_label, Edit::CopySupply, false, cx)
-                .h(px(28.))
-                .px(px(if self.compact { 8. } else { 10. }))
-                .text_size(px(12.5)),
-        );
+        if can_copy {
+            right_tools = right_tools.child(
+                button(copy_label, Edit::CopySupply, false, cx)
+                    .h(px(28.))
+                    .px(px(if self.compact { 8. } else { 10. }))
+                    .text_size(px(12.5)),
+            );
+        }
         let supply_tip = |bad: bool, dirty_other: bool, live: bool| -> Option<&'static str> {
             if bad {
                 Some("该供电方案含无效数值")
@@ -1309,7 +1348,11 @@ impl Panel {
                             ),
                     );
                 }
-                let live_badge = (!d.unified)
+                let can_step_now = !status.incomplete
+                    && !status.pending[0]
+                    && !status.screens.is_empty()
+                    && status.screens.len() == status.brightness.len();
+                let live_badge = (!d.unified && !can_step_now)
                     .then(|| {
                         status.status[0].iter().find_map(|entry| {
                             let rest = entry.strip_prefix(name.as_str())?.strip_prefix(" · ")?;
@@ -1343,8 +1386,12 @@ impl Panel {
                 let mut slider_panel = p.inset_panel().gap(px(9.)).child(screen_head).child(line);
                 if has_unverified_low {
                     slider_panel = slider_panel.child(
-                        p.hint("含未验证的极低亮度（≤10%），可在下方「当前设置」中先试用确认")
-                            .text_color(rgb(p.amber)),
+                        p.hint(if can_step_now {
+                            "含未验证的极低亮度（≤10%），请在上方「实时亮度」中先试用确认"
+                        } else {
+                            "含未验证的极低亮度（≤10%），请在「当前设置」中先试用确认"
+                        })
+                        .text_color(rgb(p.amber)),
                     );
                 }
                 card = card.child(slider_panel);
@@ -1423,7 +1470,7 @@ impl Panel {
                 }
             }
         } else if g == 1 {
-            let mut rows = p.inset_panel().gap(px(10.));
+            let mut rows = p.inset_panel().gap(px(8.));
             for (i, name) in TIMEOUTS.iter().enumerate() {
                 if i > 0 {
                     rows = rows.child(p.rule());
@@ -1523,11 +1570,11 @@ impl Panel {
                     "有待机时间设为 1 分钟，可能很快关屏、睡眠或休眠。请核对插电和电池设置。",
                 ));
             }
-            card = card.child(rows).child(p.hint(
-                "单位为分钟。关屏和睡眠从空闲起算，0 表示永不。休眠从睡眠后起算，0 使用系统自适应策略。",
-            ));
+            card = card
+                .child(rows)
+                .child(p.hint("单位分钟 · 0 表示永不（休眠为系统自适应）"));
         } else {
-            let mut rows = p.inset_panel().gap(px(10.));
+            let mut rows = p.inset_panel().gap(px(8.));
             for j in 0..2 {
                 if j > 0 {
                     rows = rows.child(p.rule());
@@ -1567,37 +1614,56 @@ impl Panel {
             }
             card = card
                 .child(rows)
-                .child(p.hint("仅更改 Windows 电源模式偏好，系统可能暂时采用其他模式。"));
-        }
-        let mut live_head = section_header().min_h(px(32.)).child(p.heading_tinted(
-            '\u{e9d9}',
-            "当前设置",
-            p.accent_soft,
-            p.accent,
-        ));
-        if g != 0 {
-            live_head = live_head.child(self.btn("重新检测", Action::Send(Cmd::ScanPower), cx));
-        }
-        let mut live = p.card().gap(px(10.)).child(live_head);
-        if self.v.cfg.power.enabled[g] {
-            live = live.child(if self.v.state.paused {
-                p.banner(
-                    StatusTone::Warn,
-                    '\u{e769}',
-                    "计划已暂停，当前显示上次读数。可重新检测或在侧栏恢复计划。",
-                )
-            } else {
-                row()
-                    .gap(px(8.))
-                    .child(p.muted_badge(format!("下次切换 {}", time(status.next[g], true))))
-                    .child(p.hint("供电变化时自动重新计算"))
-            })
+                .child(p.hint("设置 Windows 电源偏好，系统可能按需临时调整。"));
         }
         let can_step_screens = g == 0
             && !status.incomplete
             && !status.pending[0]
             && !status.screens.is_empty()
             && status.screens.len() == status.brightness.len();
+        let live_title = if g == 0 && can_step_screens {
+            "实时亮度"
+        } else {
+            "当前设置"
+        };
+        let mut live_head = section_header().min_h(px(30.)).child(p.heading_tinted(
+            if g == 0 && can_step_screens {
+                '\u{e706}'
+            } else {
+                '\u{e9d9}'
+            },
+            live_title,
+            if g == 0 && can_step_screens {
+                p.amber_soft
+            } else {
+                p.accent_soft
+            },
+            if g == 0 && can_step_screens {
+                p.amber
+            } else {
+                p.accent
+            },
+        ));
+        if !status.originals[g].is_empty() {
+            live_head = live_head.child(
+                button("恢复原始设置", Edit::Restore, false, cx)
+                    .h(px(28.))
+                    .px(px(10.))
+                    .text_size(px(12.5))
+                    .tooltip(|w, cx| {
+                        Tooltip::new("恢复启用前的系统原值并停用本页计划，已配置的规则会保留")
+                            .build(w, cx)
+                    }),
+            );
+        }
+        let mut live = p.card().gap(px(10.)).child(live_head);
+        if self.v.cfg.power.enabled[g] && self.v.state.paused {
+            live = live.child(p.banner(
+                StatusTone::Warn,
+                '\u{e769}',
+                "计划已暂停，当前显示上次读数。可重新检测或在侧栏恢复自动化。",
+            ));
+        }
         if status.status[g].is_empty() {
             live = live.child(p.inset_panel().child(p.hint("正在读取设备与系统设置…")))
         } else if can_step_screens {
@@ -1612,7 +1678,13 @@ impl Panel {
                     has_offline = true;
                 }
             }
-            for ((id, name), &level) in status.screens.iter().zip(&status.brightness) {
+            let mut screen_list = col().gap(px(8.));
+            for (idx, ((id, name), &level)) in
+                status.screens.iter().zip(&status.brightness).enumerate()
+            {
+                if idx > 0 {
+                    screen_list = screen_list.child(p.rule());
+                }
                 let held_screen = status.status[0]
                     .iter()
                     .any(|entry| entry.starts_with(name.as_str()) && entry.contains("手动保持"));
@@ -1630,75 +1702,89 @@ impl Panel {
                     .copied()
                     .filter_map(|pct| status.low_targets.get(id)?.get(pct as usize).copied())
                     .collect();
-                let mut screen_panel = p
-                    .inset_panel()
-                    .gap(px(8.))
-                    .child(
-                        row()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(8.))
-                            .child(
-                                row()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_color(rgb(p.accent))
-                                            .child(glyph('\u{e7f4}', 14.5)),
+                let bar_color = if level <= crate::safety::LOW {
+                    p.amber
+                } else {
+                    p.accent
+                };
+                let mut screen_item = col().gap(px(6.)).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            row()
+                                .flex_none()
+                                .w(px(if self.compact { 116. } else { 150. }))
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(rgb(p.accent))
+                                        .child(glyph('\u{e7f4}', 14.)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_size(px(13.5))
+                                        .child(name.clone()),
+                                )
+                                .when(held_screen, |r| {
+                                    r.child(
+                                        p.badge(p.amber_soft, p.amber, "保持")
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .text_size(px(10.5)),
                                     )
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_size(px(13.5))
-                                            .child(name.clone()),
-                                    )
-                                    .when(held_screen, |r| {
-                                        r.child(p.badge(p.amber_soft, p.amber, "手动保持"))
-                                    }),
-                            )
-                            .child(
-                                row()
-                                    .gap(px(8.))
-                                    .child(
-                                        self.btn_disabled("−5%", adjust(false), level == 0, cx)
-                                            .h(px(28.))
-                                            .px(px(10.)),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(44.))
-                                            .flex()
-                                            .justify_center()
-                                            .font_family("Segoe UI")
-                                            .text_size(px(14.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .when(level <= crate::safety::LOW, |d| {
-                                                d.text_color(rgb(p.amber))
-                                            })
-                                            .child(format!("{level}%")),
-                                    )
-                                    .child(
-                                        self.btn_disabled("+5%", adjust(true), level >= 100, cx)
-                                            .h(px(28.))
-                                            .px(px(10.)),
-                                    ),
-                            ),
-                    )
-                    .child(p.progress_bar(
-                        level as f32 / 100.,
-                        if level <= crate::safety::LOW {
-                            p.amber
-                        } else {
-                            p.accent
-                        },
-                    ));
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(48.))
+                                .child(p.progress_bar(level as f32 / 100., bar_color)),
+                        )
+                        .child(
+                            row()
+                                .flex_none()
+                                .gap(px(6.))
+                                .child(
+                                    self.btn_disabled("−5%", adjust(false), level == 0, cx)
+                                        .h(px(26.))
+                                        .px(px(9.))
+                                        .text_size(px(12.5)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(40.))
+                                        .flex()
+                                        .justify_center()
+                                        .font_family("Segoe UI")
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .when(level <= crate::safety::LOW, |d| {
+                                            d.text_color(rgb(p.amber))
+                                        })
+                                        .child(format!("{level}%")),
+                                )
+                                .child(
+                                    self.btn_disabled("+5%", adjust(true), level >= 100, cx)
+                                        .h(px(26.))
+                                        .px(px(9.))
+                                        .text_size(px(12.5)),
+                                ),
+                        ),
+                );
                 if !low.is_empty() {
                     let mut options = row().gap(px(8.)).flex_wrap().child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(p.muted))
-                            .child("实际极低亮度"),
+                            .child("极低亮度验证"),
                     );
                     for pct in low {
                         if status
@@ -1708,7 +1794,8 @@ impl Panel {
                         {
                             options = options.child(
                                 p.badge(p.success_soft, p.success, format!("{pct}% 已验证"))
-                                    .font_family("Segoe UI"),
+                                    .font_family("Segoe UI")
+                                    .text_size(px(11.5)),
                             );
                         } else {
                             options = options.child(
@@ -1717,25 +1804,29 @@ impl Panel {
                                     Action::Send(Cmd::TestLow(id.clone(), status.discovery, pct)),
                                     cx,
                                 )
-                                .h(px(26.))
-                                .px(px(9.))
-                                .text_size(px(12.5)),
+                                .h(px(24.))
+                                .px(px(8.))
+                                .text_size(px(12.)),
                             );
                         }
                     }
-                    screen_panel = screen_panel.child(p.rule()).child(options).child(p.hint(
-                        if self.v.safety.confirm_low {
-                            format!(
-                                "试用后请在 {} 秒内确认，超时恢复原亮度。",
-                                self.v.safety.seconds
-                            )
-                        } else {
-                            "已关闭手动确认，试用将直接生效。".into()
-                        },
-                    ));
+                    let trial_tip = if self.v.safety.confirm_low {
+                        format!("{} 秒未确认自动恢复", self.v.safety.seconds)
+                    } else {
+                        "已关闭手动确认".into()
+                    };
+                    screen_item = screen_item.child(
+                        row()
+                            .justify_between()
+                            .gap(px(8.))
+                            .pl(px(20.))
+                            .child(options)
+                            .child(p.hint(trial_tip).text_size(px(12.))),
+                    );
                 }
-                live = live.child(screen_panel);
+                screen_list = screen_list.child(screen_item);
             }
+            live = live.child(screen_list);
             if has_offline {
                 live = live.child(offline_tiles);
             }
@@ -1743,21 +1834,17 @@ impl Panel {
                 live = live.child(render_status_item(line, p, false));
             }
         } else if g == 1 {
-            let mut ac_tiles = row().flex_wrap().gap(px(8.));
-            let mut dc_tiles = row().flex_wrap().gap(px(8.));
-            let mut has_ac = false;
-            let mut has_dc = false;
+            let mut ac_items = Vec::new();
+            let mut dc_items = Vec::new();
             let mut other_tiles = row().flex_wrap().gap(px(8.));
             let mut has_other = false;
             let mut alerts = Vec::new();
             for line in &status.status[g] {
                 if is_reading_tile(line) {
                     if let Some(rest) = line.strip_prefix("插电 · ") {
-                        ac_tiles = ac_tiles.child(render_status_item(rest, p, self.compact));
-                        has_ac = true;
+                        ac_items.push(rest);
                     } else if let Some(rest) = line.strip_prefix("电池 · ") {
-                        dc_tiles = dc_tiles.child(render_status_item(rest, p, self.compact));
-                        has_dc = true;
+                        dc_items.push(rest);
                     } else {
                         other_tiles = other_tiles.child(render_status_item(line, p, self.compact));
                         has_other = true;
@@ -1766,26 +1853,37 @@ impl Panel {
                     alerts.push(line.as_str());
                 }
             }
-            for (is_ac, has, tiles, label, icon) in [
-                (true, has_ac, ac_tiles, "插电", '\u{e945}'),
-                (false, has_dc, dc_tiles, "使用电池", '\u{e850}'),
+            let mut supply_rows = col().gap(px(8.));
+            let mut rendered_rows = 0usize;
+            for (is_ac, items, label, icon) in [
+                (true, ac_items, "插电", '\u{e945}'),
+                (false, dc_items, "电池", '\u{e850}'),
             ] {
-                if !has {
+                if items.is_empty() {
                     continue;
                 }
+                if rendered_rows > 0 {
+                    supply_rows = supply_rows.child(p.rule());
+                }
+                rendered_rows += 1;
                 let active_supply = status.ac == Some(is_ac);
                 let tint = if is_ac { p.accent } else { p.amber };
                 let soft = if is_ac { p.accent_soft } else { p.amber_soft };
-                live = live.child(
-                    p.inset_panel()
-                        .gap(px(8.))
-                        .when(active_supply, |panel| {
-                            panel.border_color(rgba(
-                                (tint << 8) | if p.is_dark { 0x52 } else { 0x3a },
-                            ))
-                        })
+                let mut metrics_row = row().flex_1().min_w_0().gap_x(px(16.)).gap_y(px(4.));
+                for item in items {
+                    metrics_row = metrics_row.child(render_inline_reading(item, p));
+                }
+                supply_rows = supply_rows.child(
+                    row()
+                        .gap(px(10.))
+                        .px(px(6.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .when(active_supply, |r| r.bg(p.inset_bg()))
                         .child(
                             row()
+                                .flex_none()
+                                .w(px(if self.compact { 84. } else { 104. }))
                                 .gap(px(6.))
                                 .child(
                                     div()
@@ -1794,8 +1892,8 @@ impl Panel {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(if active_supply {
                                             p.ink
                                         } else {
@@ -1803,10 +1901,20 @@ impl Panel {
                                         }))
                                         .child(label),
                                 )
-                                .when(active_supply, |r| r.child(p.badge(soft, tint, "当前供电"))),
+                                .when(active_supply, |r| {
+                                    r.child(
+                                        p.badge(soft, tint, "当前")
+                                            .px(px(5.5))
+                                            .py(px(1.))
+                                            .text_size(px(10.5)),
+                                    )
+                                }),
                         )
-                        .child(tiles),
+                        .child(metrics_row),
                 );
+            }
+            if rendered_rows > 0 {
+                live = live.child(supply_rows);
             }
             if has_other {
                 live = live.child(other_tiles);
@@ -1815,48 +1923,107 @@ impl Panel {
                 live = live.child(render_status_item(line, p, false));
             }
         } else {
-            let mut tiles = row().flex_wrap().gap(px(8.));
+            let mut summary = row().flex_wrap().gap(px(10.));
             let mut has_tiles = false;
             let mut alerts = Vec::new();
             for line in &status.status[g] {
                 if is_reading_tile(line) {
-                    let is_active_supply = g == 2
-                        && ((status.ac == Some(true) && line.starts_with("插电 · "))
-                            || (status.ac == Some(false) && line.starts_with("电池 · ")));
-                    let mut chip = render_status_item(line, p, self.compact);
-                    if is_active_supply {
-                        let tint = if status.ac == Some(true) {
-                            p.accent
-                        } else {
-                            p.amber
-                        };
-                        chip = chip
-                            .border_color(rgba((tint << 8) | if p.is_dark { 0x58 } else { 0x3e }));
+                    if let Some((supply_label, rest)) = line.split_once(" · ")
+                        && matches!(supply_label, "插电" | "电池")
+                    {
+                        let is_ac = supply_label == "插电";
+                        let active_supply = status.ac == Some(is_ac);
+                        let tint = if is_ac { p.accent } else { p.amber };
+                        let soft = if is_ac { p.accent_soft } else { p.amber_soft };
+                        let icon = if is_ac { '\u{e945}' } else { '\u{e850}' };
+                        let held = rest.ends_with(" · 手动保持");
+                        let value = rest.strip_suffix(" · 手动保持").unwrap_or(rest);
+                        summary = summary.child(
+                            row()
+                                .flex_1()
+                                .min_w(px(180.))
+                                .justify_between()
+                                .px(px(11.))
+                                .py(px(7.))
+                                .rounded(px(7.))
+                                .bg(p.inset_bg())
+                                .border_1()
+                                .border_color(if active_supply {
+                                    rgba((tint << 8) | if p.is_dark { 0x52 } else { 0x3a }).into()
+                                } else {
+                                    p.inset_border()
+                                })
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_color(rgb(if active_supply {
+                                                    tint
+                                                } else {
+                                                    p.muted
+                                                }))
+                                                .child(glyph(icon, 13.5)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .text_color(rgb(if active_supply {
+                                                    p.ink
+                                                } else {
+                                                    p.muted
+                                                }))
+                                                .child(supply_label.to_owned()),
+                                        )
+                                        .when(active_supply, |r| {
+                                            r.child(
+                                                p.badge(soft, tint, "当前")
+                                                    .px(px(5.5))
+                                                    .py(px(1.))
+                                                    .text_size(px(10.5)),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    row()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(if held { p.amber } else { p.ink }))
+                                                .child(value.to_owned()),
+                                        )
+                                        .when(held, |r| {
+                                            r.child(
+                                                p.badge(p.amber_soft, p.amber, "保持")
+                                                    .px(px(5.))
+                                                    .py(px(0.5))
+                                                    .text_size(px(10.5)),
+                                            )
+                                        }),
+                                ),
+                        );
+                    } else {
+                        summary = summary.child(render_status_item(line, p, self.compact));
                     }
-                    tiles = tiles.child(chip);
                     has_tiles = true;
                 } else {
                     alerts.push(line.as_str());
                 }
             }
             if has_tiles {
-                live = live.child(tiles);
+                live = live.child(summary);
             }
             for line in alerts {
                 live = live.child(render_status_item(line, p, false));
             }
         }
-        if !status.originals[g].is_empty() {
-            live = live.child(p.rule()).child(
-                row()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(p.hint("恢复原始设置后将停用本页，并保留上方规则"))
-                    .child(button("恢复原始设置", Edit::Restore, false, cx)),
-            );
+        if g == 0 && can_step_screens {
+            body.child(live).child(card)
+        } else {
+            body.child(card).child(live)
         }
-        body.child(card).child(live)
     }
     pub(super) fn power_footer(
         &self,
@@ -1909,9 +2076,9 @@ impl Panel {
         } else if !message.is_empty() {
             message
         } else if dirty {
-            "本页有未保存的更改"
+            "有未保存的更改"
         } else {
-            "本页已保存"
+            "已保存"
         };
         let text_tone = if invalid_tab || msg_error {
             Some(p.danger)
@@ -1943,6 +2110,70 @@ impl Panel {
                 ),
         )
     }
+}
+
+fn supplies_differ(
+    d: &Rules,
+    g: usize,
+    unavailable: &[[bool; 3]; 2],
+    screens: &[(String, String)],
+) -> bool {
+    match g {
+        0 => {
+            if d.unified {
+                d.brightness[0..2] != d.brightness[2..4]
+            } else {
+                d.brightness[0..2] != d.brightness[2..4]
+                    || d.screens.values().any(|vals| vals[0..2] != vals[2..4])
+                    || screens.iter().any(|(id, _)| {
+                        let vals = d.screens.get(id).unwrap_or(&d.brightness);
+                        vals[0..2] != vals[2..4]
+                    })
+            }
+        }
+        1 => (0..3).any(|i| {
+            !unavailable[0][i] && !unavailable[1][i] && d.seconds[i][0..2] != d.seconds[i][2..4]
+        }),
+        _ => d.modes[0..2] != d.modes[2..4],
+    }
+}
+
+fn render_inline_reading(item: &str, p: Palette) -> Div {
+    let held = item.ends_with(" · 手动保持");
+    let plain = item.strip_suffix(" · 手动保持").unwrap_or(item);
+    if let Some((label, value)) = plain.rsplit_once(" · ") {
+        let mut r = p
+            .readout(label, value)
+            .when(held, |d| d.text_color(rgb(p.amber)));
+        if held {
+            r = r.child(
+                p.badge(p.amber_soft, p.amber, "保持")
+                    .px(px(5.))
+                    .py(px(0.5))
+                    .text_size(px(10.5)),
+            );
+        }
+        r
+    } else {
+        p.hint(item)
+    }
+}
+
+fn visible_activity_categories(
+    rows: &std::collections::VecDeque<crate::activity::Change>,
+    active_filter: u8,
+) -> Vec<u8> {
+    let mut present = [false; 6];
+    for entry in rows {
+        let cat = entry.target.category() as usize;
+        if (1..present.len()).contains(&cat) {
+            present[cat] = true;
+        }
+    }
+    if (1..present.len()).contains(&(active_filter as usize)) {
+        present[active_filter as usize] = true;
+    }
+    (1..=5).filter(|&cat| present[cat as usize]).collect()
 }
 
 fn common_reading_time(times: [Option<i64>; 3]) -> Option<i64> {
@@ -2170,5 +2401,64 @@ mod tests {
             Reconciled::Uncertain
         );
         assert_eq!(draft.screens["absent"], saved);
+    }
+
+    #[test]
+    fn activity_filter_lists_only_populated_and_active_categories() {
+        use crate::activity::{Change, Source, Target};
+        use std::collections::VecDeque;
+
+        let mut rows = VecDeque::new();
+        assert!(super::visible_activity_categories(&rows, 0).is_empty());
+        assert_eq!(super::visible_activity_categories(&rows, 3), vec![3]);
+        rows.push_back(Change {
+            at: 1,
+            target: Target::App,
+            before: 0,
+            after: 1,
+            source: Source::Schedule,
+            failed: false,
+        });
+        assert_eq!(super::visible_activity_categories(&rows, 0), vec![1]);
+        rows.push_back(Change {
+            at: 2,
+            target: Target::Refresh(1),
+            before: 60_000,
+            after: 120_000,
+            source: Source::Manual,
+            failed: false,
+        });
+        assert_eq!(super::visible_activity_categories(&rows, 0), vec![1, 5]);
+        assert_eq!(super::visible_activity_categories(&rows, 2), vec![1, 2, 5]);
+    }
+
+    #[test]
+    fn supplies_differ_detects_matching_and_diverging_profiles() {
+        use crate::power::Mode;
+        let mut r = Rules::default();
+        let avail = [[false; 3]; 2];
+        assert!(super::supplies_differ(&r, 0, &avail, &[]));
+        r.brightness = [70, 40, 70, 40];
+        assert!(!super::supplies_differ(&r, 0, &avail, &[]));
+        r.unified = false;
+        r.screens.insert("scr-1".into(), [70, 40, 50, 40]);
+        assert!(super::supplies_differ(&r, 0, &avail, &[]));
+
+        r.seconds = [[600, 300, 600, 300]; 3];
+        assert!(!super::supplies_differ(&r, 1, &avail, &[]));
+        r.seconds[0][2] = 120;
+        assert!(super::supplies_differ(&r, 1, &avail, &[]));
+        let unavail = [[true, false, false], [false, false, false]];
+        assert!(!super::supplies_differ(&r, 1, &unavail, &[]));
+
+        r.modes = [
+            Mode::Balanced,
+            Mode::Efficiency,
+            Mode::Balanced,
+            Mode::Efficiency,
+        ];
+        assert!(!super::supplies_differ(&r, 2, &avail, &[]));
+        r.modes[2] = Mode::Performance;
+        assert!(super::supplies_differ(&r, 2, &avail, &[]));
     }
 }

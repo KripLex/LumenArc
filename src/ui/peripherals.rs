@@ -266,37 +266,46 @@ impl Panel {
             let right_badges = row()
                 .gap(px(6.))
                 .when(d.simulated, |r| {
-                    r.child(p.badge(p.amber_soft, p.amber, "模拟设备"))
+                    r.child(p.badge(p.amber_soft, p.amber, "模拟"))
                 })
-                .child(p.badge(
-                    p.accent_soft,
-                    p.accent,
-                    if meta.official {
-                        "官方适配"
-                    } else if m.program() {
+                .when(!meta.official, |r| {
+                    r.child(p.soft_pill(if m.program() {
                         "社区适配"
                     } else {
                         "状态文件"
-                    },
-                ))
+                    }))
+                })
                 .child(state_badge);
-            let mut card = p.card().gap(px(12.)).child(
-                section_header()
-                    .child(
-                        row()
-                            .gap(px(9.))
-                            .child(p.heading_tinted(icon, name, p.accent_soft, p.accent))
-                            .when(card_dirty, |r| {
-                                r.child(self.undo_btn(
-                                    "撤销此项",
-                                    Action::PeripheralDraft(draft_index, None),
-                                    true,
-                                    cx,
-                                ))
-                            }),
-                    )
-                    .child(right_badges),
-            );
+            let compact_offline = !d.connected()
+                && !d.readings.iter().any(|r| r.listening)
+                && meta.official
+                && meta.error.is_empty();
+            let mut card = p
+                .card()
+                .gap(px(10.))
+                .when(compact_offline, |c| c.py(px(12.)))
+                .child(
+                    section_header()
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(p.heading_tinted(icon, name, p.accent_soft, p.accent))
+                                .when(card_dirty, |r| {
+                                    r.child(
+                                        self.undo_btn(
+                                            "撤销此项",
+                                            Action::PeripheralDraft(draft_index, None),
+                                            true,
+                                            cx,
+                                        )
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .text_size(px(12.)),
+                                    )
+                                }),
+                        )
+                        .child(right_badges),
+                );
             if !meta.official {
                 card = self.adapter_actions(
                     card,
@@ -371,7 +380,7 @@ impl Panel {
                 ));
             } else if !d.pending && (d.simulated || link.is_some()) {
                 let current_rate = link.map(|(_, v)| v).or(d.readings[0].rates[0]);
-                let mut manual_head = row().justify_between().gap(px(8.)).child(
+                let mut manual_left = row().gap(px(8.)).child(
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(13.5))
@@ -379,25 +388,18 @@ impl Panel {
                         .child("立即调整（Hz）"),
                 );
                 if let Some((_, end)) = d.hold {
-                    manual_head = manual_head.child(
-                        row()
-                            .gap(px(6.))
-                            .child(p.badge(
-                                p.amber_soft,
-                                p.amber,
-                                format!("临时调整至 {}", time(Some(end), true)),
-                            ))
-                            .child(
-                                self.btn(
-                                    "恢复此项",
-                                    Action::Send(command(Change::Restore(slot))),
-                                    cx,
-                                )
-                                .h(px(26.))
-                                .px(px(9.))
-                                .text_size(px(12.5)),
-                            ),
-                    );
+                    manual_left = manual_left
+                        .child(p.badge(
+                            p.amber_soft,
+                            p.amber,
+                            format!("临时至 {}", time(Some(end), true)),
+                        ))
+                        .child(
+                            self.btn("恢复此项", Action::Send(command(Change::Restore(slot))), cx)
+                                .h(px(24.))
+                                .px(px(8.))
+                                .text_size(px(12.)),
+                        );
                 }
                 let mut rate_group = p.group().flex_wrap();
                 for &v in choices {
@@ -417,21 +419,20 @@ impl Panel {
                     );
                 }
                 card = card.child(
-                    p.inset_panel()
+                    row()
+                        .justify_between()
                         .gap(px(8.))
-                        .child(manual_head)
-                        .child(row().child(rate_group))
-                        .child(p.hint(if meta.official {
-                            "以上档位均已实机验证，切换免确认。每次写入仍会备份并核对配置。"
-                        } else {
-                            "档位由适配器声明。写入后会回读，设备备份由适配器负责。"
-                        })),
+                        .child(manual_left)
+                        .child(rate_group),
                 );
+                if !meta.official {
+                    card = card.child(
+                        p.hint("档位由适配器声明，写入后自动回读；设备备份由适配器负责。")
+                            .text_size(px(12.)),
+                    );
+                }
             } else if !d.pending {
-                card = card.child(
-                    p.inset_panel()
-                        .child(p.hint("当前无法写入，已启用的计划会等待设备就绪。")),
-                );
+                card = card.child(p.hint("当前无法写入，已启用的计划会等待设备就绪。"));
             }
             // Schedule header & mode switcher.
             let mut modes = p.group();
@@ -631,22 +632,20 @@ impl Panel {
             page = page.child(card);
         }
         let list = &self.v.adapters;
-        let mut heading = p
-            .card()
-            .gap(px(8.))
-            .child(
-                section_header()
-                    .child(p.heading_tinted('\u{e8f1}', "管理适配器", p.accent_soft, p.accent))
-                    .child(
-                        row()
-                            .gap(px(8.))
-                            .child(self.btn("适配文档", Action::AdapterGuide, cx))
-                            .child(self.btn("打开设备目录", Action::AdapterFolder, cx)),
-                    ),
-            )
-            .child(p.hint(
-                "每台设备一个子目录，放入 device.toml 和适配器后点击「刷新设备」。只授权可信程序。",
-            ));
+        let mut heading = p.card().py(px(12.)).gap(px(6.)).child(
+            section_header()
+                .child(p.setting_item(
+                    '\u{e8f1}',
+                    "管理适配器",
+                    "放入 device.toml 与适配器后点击刷新，仅授权可信程序",
+                ))
+                .child(
+                    row()
+                        .gap(px(8.))
+                        .child(self.btn("适配文档", Action::AdapterGuide, cx))
+                        .child(self.btn("打开设备目录", Action::AdapterFolder, cx)),
+                ),
+        );
         if !list.warning.is_empty() {
             heading = heading.child(p.hint(list.warning.clone()).text_color(rgb(p.amber)))
         }
@@ -700,9 +699,9 @@ impl Panel {
         } else if !message.is_empty() {
             message
         } else if dirty {
-            "本页有未保存的更改"
+            "有未保存的更改"
         } else {
-            "本页已保存"
+            "已保存"
         };
         let text_tone = if (invalid && !needs_location) || msg_error {
             Some(p.danger)

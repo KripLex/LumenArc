@@ -197,6 +197,7 @@ enum Action {
     DisplayTab(bool),
     SafetyDelay(u8),
     SafetyDetails,
+    ToggleShortcuts,
     SafetyRestore(usize),
     Review(String, Cmd),
     LowSetting(bool),
@@ -297,6 +298,7 @@ struct Panel {
     peripheral_drafts: Vec<Option<crate::peripherals::Rule>>,
     rates_tab: bool,
     safety_details: bool,
+    shortcuts_open: bool,
     rate_drafts: std::collections::BTreeMap<String, crate::refresh::Rule>,
     rate_editors: editors::PlanFields<String>,
     peripheral_editors: editors::PlanFields<usize>,
@@ -383,6 +385,27 @@ fn automation_status(paused: bool, high: bool) -> (&'static str, StatusTone) {
         ("高对比度下仅暂停主题切换", StatusTone::Warn)
     } else {
         ("后台运行中", StatusTone::Ok)
+    }
+}
+fn header_status_action(
+    connected: bool,
+    loading: bool,
+    pending_power: Option<usize>,
+    needs_check: bool,
+    paused: bool,
+) -> Option<(Action, &'static str)> {
+    if loading && !connected {
+        None
+    } else if !connected {
+        Some((Action::Connect, "点击重新连接后台"))
+    } else if let Some(group) = pending_power {
+        Some((Action::Page(Page::DEVICES[group]), "点击前往处理待恢复项"))
+    } else if needs_check {
+        Some((Action::Page(Page::Diagnostics), "点击前往诊断页查看详情"))
+    } else if paused {
+        Some((Action::ToggleAutomation(false), "点击恢复自动化计划"))
+    } else {
+        None
     }
 }
 fn countdown(target: Option<(i64, bool)>, now: i64) -> Option<String> {
@@ -494,7 +517,10 @@ fn action_fingerprint(a: &Action, style: ButtonStyle, text: &str) -> u64 {
     // Toggles and stateful disclosure buttons change label text when clicked;
     // omit text from their fingerprint so keyboard focus stays on the control.
     let label_varies = style == ButtonStyle::Toggle
-        || matches!(a, Action::SafetyDetails | Action::ToggleAutomation(_));
+        || matches!(
+            a,
+            Action::SafetyDetails | Action::ToggleShortcuts | Action::ToggleAutomation(_)
+        );
     if !label_varies {
         text.hash(&mut h);
     }
@@ -591,7 +617,12 @@ fn action_fingerprint(a: &Action, style: ButtonStyle, text: &str) -> u64 {
     }
     h.finish()
 }
-fn action_icon(a: &Action, safety_details: bool, p: Palette) -> Option<(char, Option<u32>)> {
+fn action_icon(
+    a: &Action,
+    safety_details: bool,
+    shortcuts_open: bool,
+    p: Palette,
+) -> Option<(char, Option<u32>)> {
     match a {
         Action::Send(Cmd::Paint(_, true)) => Some(('\u{e706}', Some(p.amber))),
         Action::Send(Cmd::Paint(_, false)) => Some(('\u{e708}', Some(p.night))),
@@ -630,6 +661,14 @@ fn action_icon(a: &Action, safety_details: bool, p: Palette) -> Option<(char, Op
         | Action::SaveAllPeripherals => Some(('\u{e74e}', None)),
         Action::SafetyDetails => Some((
             if safety_details {
+                '\u{e70e}'
+            } else {
+                '\u{e70d}'
+            },
+            None,
+        )),
+        Action::ToggleShortcuts => Some((
+            if shortcuts_open {
                 '\u{e70e}'
             } else {
                 '\u{e70d}'
@@ -1199,6 +1238,7 @@ impl Panel {
                     | Action::Page(_)
                     | Action::History(_)
                     | Action::ActivityFilter(_)
+                    | Action::ToggleShortcuts
                     | Action::DismissNote
                     | Action::OpenLink(_)
                     | Action::BrowserDownload
@@ -1237,6 +1277,9 @@ impl Panel {
                 if self.safety_details {
                     self.send(Cmd::ReviewSafety, cx)
                 }
+            }
+            Action::ToggleShortcuts => {
+                self.shortcuts_open = !self.shortcuts_open;
             }
             Action::Review(text, cmd) => self.confirm = Some(Confirm::Safety(text, Box::new(cmd))),
             Action::LowSetting(manual) => {
@@ -1704,17 +1747,11 @@ impl Panel {
                 row()
                     .justify_between()
                     .gap(px(8.))
-                    .child(
-                        col()
-                            .gap(px(3.))
-                            .child(p.heading_tinted(
-                                '\u{e895}',
-                                "自动检查更新",
-                                p.accent_soft,
-                                p.accent,
-                            ))
-                            .child(p.hint("每天检查 GitHub Releases，确认后下载并重启。")),
-                    )
+                    .child(p.setting_item(
+                        '\u{e895}',
+                        "自动检查更新",
+                        "每天检查 GitHub Releases，确认后下载并重启",
+                    ))
                     .child(self.toggle_btn(
                         if u.automatic {
                             "已开启"
@@ -1852,6 +1889,15 @@ impl Panel {
         buttons: Div,
     ) -> Div {
         let full_text = status.text.to_owned();
+        let border_col: Hsla = match status.text_tone {
+            Some(c) if c == p.danger => {
+                rgba((p.danger << 8) | if p.is_dark { 0x50 } else { 0x3a }).into()
+            }
+            Some(c) if c == p.amber => {
+                rgba((p.amber << 8) | if p.is_dark { 0x48 } else { 0x36 }).into()
+            }
+            _ => rgb(p.stroke).into(),
+        };
         let status_view = div()
             .flex()
             .flex_1()
@@ -1891,9 +1937,9 @@ impl Panel {
             .justify_between()
             .gap(px(12.))
             .px(px(pad))
-            .py(px(12.))
+            .py(px(11.))
             .border_t_1()
-            .border_color(rgb(p.stroke))
+            .border_color(border_col)
             .bg(p.card_bg())
             .child(status_view)
             .child(buttons.flex_none().flex_nowrap())
@@ -2276,7 +2322,9 @@ impl Panel {
                 }
                 ButtonStyle::Standard | ButtonStyle::Toggle => {}
             }
-            if let Some((code, icon_color)) = action_icon(&a, self.safety_details, p) {
+            if let Some((code, icon_color)) =
+                action_icon(&a, self.safety_details, self.shortcuts_open, p)
+            {
                 let mut g = glyph(code, 14.);
                 if let Some(tint) = icon_color
                     && !primary
@@ -2650,13 +2698,8 @@ impl Render for Panel {
             )
             .child(sidebar_links.vertical_scrollbar(&self.nav_scroll))
             .child(nav_footer);
-        let (state, tone) = if self.loading && !self.connected {
-            ("正在读取…", StatusTone::Warn)
-        } else if !self.connected {
-            ("后台未连接", StatusTone::Error)
-        } else if v.power.pending.contains(&true) {
-            ("原始设置待恢复", StatusTone::Warn)
-        } else if v
+        let pending_power = v.power.pending.iter().position(|&pending| pending);
+        let needs_check = v
             .power
             .faults
             .iter()
@@ -2670,8 +2713,14 @@ impl Render for Panel {
             || !v.tray
             || !v.watching
             || v.sample_error
-            || self.samples.failed
-        {
+            || self.samples.failed;
+        let (state, tone) = if self.loading && !self.connected {
+            ("正在读取…", StatusTone::Warn)
+        } else if !self.connected {
+            ("后台未连接", StatusTone::Error)
+        } else if pending_power.is_some() {
+            ("原始设置待恢复", StatusTone::Warn)
+        } else if needs_check {
             ("需要检查", StatusTone::Warn)
         } else {
             automation_status(v.state.paused, high)
@@ -2682,7 +2731,31 @@ impl Render for Panel {
         } else if self.scanning.is_some() {
             header_status = header_status.child(p.muted_badge("刷新中…"));
         }
-        header_status = header_status.child(p.status(state, tone));
+        let status_pill = p.status(state, tone);
+        let status_action = header_status_action(
+            self.connected,
+            self.loading,
+            pending_power,
+            needs_check,
+            v.state.paused,
+        );
+        if let Some((action, tip)) = status_action {
+            let hover_bg = match tone {
+                StatusTone::Ok => rgba(p.success_soft),
+                StatusTone::Warn => rgba(p.amber_soft),
+                StatusTone::Error => rgba(p.danger_soft),
+            };
+            header_status = header_status.child(
+                status_pill
+                    .id("header-status-pill")
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(hover_bg).opacity(0.9))
+                    .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                    .on_click(cx.listener(move |s, _, w, cx| s.act(action.clone(), w, cx))),
+            );
+        } else {
+            header_status = header_status.child(status_pill);
+        }
         let mut body = col()
             .px(px(pad))
             .pt(px(20.))
@@ -2822,11 +2895,12 @@ impl Render for Panel {
                     };
                     times = times.child(
                         row()
+                            .min_w(px(if self.compact { 108. } else { 132. }))
                             .px(px(if self.compact { 10. } else { 12. }))
                             .py(px(8.))
                             .gap(px(9.))
                             .rounded(px(8.))
-                            .bg(rgb(p.surface_alt))
+                            .bg(p.inset_bg())
                             .border_1()
                             .border_color(border_col)
                             .child(p.icon_badge(code, bg, tint))
@@ -2880,13 +2954,48 @@ impl Render for Panel {
                     p.card()
                         .gap(px(8.))
                         .child(header)
-                        .child(daylight(&sc, &now, p)),
+                        .when(pos.is_some(), |c| c.child(daylight(&sc, &now, p))),
                 )
                 .child(self.power_overview(p, cx))
                 .child(self.activity_card(p, cx));
         } else if self.page == Page::Peripherals {
             body = body.child(self.peripheral_page(p, cx));
         } else if self.page == Page::Colors {
+            let all_light = (0..2).all(|i| v.color_reading(i) == Some(true));
+            let all_dark = (0..2).all(|i| v.color_reading(i) == Some(false));
+            body = body.child(
+                row()
+                    .min_h(px(34.))
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(p.hint("分别安排应用与 Windows 界面浅深色"))
+                    .child(
+                        row()
+                            .gap(px(6.))
+                            .child(
+                                self.btn("全部浅色", Action::Send(Cmd::Paint(2, true)), cx)
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .text_size(px(12.5))
+                                    .when(all_light, |b| {
+                                        b.border_color(rgb(p.amber))
+                                            .text_color(rgb(p.amber))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    }),
+                            )
+                            .child(
+                                self.btn("全部深色", Action::Send(Cmd::Paint(2, false)), cx)
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .text_size(px(12.5))
+                                    .when(all_dark, |b| {
+                                        b.border_color(rgb(p.night))
+                                            .text_color(rgb(p.night))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                    }),
+                            ),
+                    ),
+            );
             for i in 0..2 {
                 let plan = self.draft.plans[i];
                 let sc = self.previews.get(&now, plan, pos);
@@ -2905,7 +3014,7 @@ impl Render for Panel {
                 } else if pos.is_none() && plan.mode == 2 {
                     "缺少位置，日出日落计划已暂停".into()
                 } else if let Some((t, b)) = sc.next {
-                    format!("{} 切换为{}", time(Some(t), true), color(b))
+                    format!("下次 {} 切换为{}", time(Some(t), true), color(b))
                 } else {
                     "暂无切换".into()
                 };
@@ -2925,33 +3034,28 @@ impl Render for Panel {
                 }
                 let card_dirty = self.draft.plans[i] != cfg.plans[i] || offset_error;
                 let can_copy = i == 1 && self.draft.plans[1] != self.draft.plans[0];
-                let mut card = p.card().child(
+                let mut card = p.card().gap(px(10.)).child(
                     section_header()
                         .child(
                             row()
                                 .gap(px(8.))
                                 .child(p.heading_tinted(icon, name, p.accent_soft, p.accent))
-                                .child(v.color_reading(i).map_or_else(
-                                    || p.muted_badge("当前 未知"),
-                                    |b| p.theme_pill(b, "当前 "),
-                                ))
+                                .when(v.color_reading(i).is_none(), |r| {
+                                    r.child(p.badge(p.danger_soft, p.danger, "读取失败"))
+                                })
                                 .when(card_dirty, |r| {
-                                    r.child(p.badge(p.amber_soft, p.amber, "已修改"))
-                                }),
-                        )
-                        .child(
-                            row()
-                                .gap(px(8.))
+                                    r.child(p.badge(p.amber_soft, p.amber, "未保存"))
+                                })
                                 .when(can_copy, |r| {
                                     r.child(
                                         self.btn("同应用计划", Action::CopyAppPlan, cx)
-                                            .when(self.compact, |b| {
-                                                b.px(px(8.)).text_size(px(12.5))
-                                            }),
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .text_size(px(12.)),
                                     )
-                                })
-                                .child(modes),
-                        ),
+                                }),
+                        )
+                        .child(modes),
                 );
                 let description = if held.is_some() {
                     p.badge(p.amber_soft, p.amber, detail)
@@ -2963,7 +3067,7 @@ impl Render for Panel {
                         })
                 };
                 if plan.mode != 0 {
-                    let mut panel_box = p.inset_panel().gap(px(10.));
+                    let mut panel_box = p.inset_panel().gap(px(9.));
                     for j in 0..2 {
                         if j > 0 {
                             panel_box = panel_box.child(p.rule());
@@ -2979,23 +3083,15 @@ impl Render for Panel {
                         } else {
                             ('\u{e708}', p.night)
                         };
-                        let mut left = row()
+                        let left = row()
                             .gap(px(8.))
-                            .child(div().text_color(rgb(tint)).child(glyph(sym, 16.)))
+                            .child(div().text_color(rgb(tint)).child(glyph(sym, 15.)))
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(px(13.5))
                                     .child(label),
                             );
-                        if !fixed && !invalid && plan.offsets[j] != 0 {
-                            let n = plan.offsets[j];
-                            left = left.child(p.muted_badge(if n > 0 {
-                                format!("延后 {n} 分钟")
-                            } else {
-                                format!("提前 {} 分钟", -n)
-                            }));
-                        }
                         let index = i * 2 + j;
                         let form_disabled = self.busy || has_confirm;
                         let controls = if fixed {
@@ -3020,7 +3116,7 @@ impl Render for Panel {
                                 .gap(px(8.))
                                 .child(preview_badge)
                                 .child(self.editors().offset(index, form_disabled))
-                                .child(p.hint("分钟"))
+                                .child(p.hint("分"))
                         };
                         panel_box =
                             panel_box.child(row().justify_between().child(left).child(controls));
@@ -3037,6 +3133,8 @@ impl Render for Panel {
                         );
                     }
                     card = card.child(panel_box);
+                } else {
+                    card = card.child(p.rule());
                 }
                 {
                     let actual = v.color_reading(i);
@@ -3059,51 +3157,16 @@ impl Render for Panel {
                         controls =
                             controls.child(self.btn("恢复此项", Action::Send(Cmd::Restore(i)), cx))
                     }
-                    card = card.child(p.rule()).child(
+                    card = card.child(
                         row()
                             .flex_wrap()
-                            .gap(px(5.))
+                            .gap(px(8.))
                             .justify_between()
                             .child(description)
                             .child(controls),
                     );
                 }
                 body = body.child(card)
-            }
-            {
-                let all_light = (0..2).all(|i| v.color_reading(i) == Some(true));
-                let all_dark = (0..2).all(|i| v.color_reading(i) == Some(false));
-                let paint = row()
-                    .gap(px(8.))
-                    .child(
-                        self.btn("全部浅色", Action::Send(Cmd::Paint(2, true)), cx)
-                            .when(all_light, |b| {
-                                b.border_color(rgb(p.amber))
-                                    .text_color(rgb(p.amber))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            }),
-                    )
-                    .child(
-                        self.btn("全部深色", Action::Send(Cmd::Paint(2, false)), cx)
-                            .when(all_dark, |b| {
-                                b.border_color(rgb(p.night))
-                                    .text_color(rgb(p.night))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            }),
-                    );
-                body = body.child(
-                    row()
-                        .justify_between()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .bg(p.card_bg())
-                        .border_1()
-                        .border_color(p.card_border())
-                        .shadow(p.card_shadow())
-                        .child(p.hint("立即切换应用与 Windows 颜色"))
-                        .child(paint),
-                );
             }
         } else if self.page.group().is_some() {
             if self.page == Page::Brightness && self.rates_tab {
@@ -3167,6 +3230,11 @@ impl Render for Panel {
                     .border_color(rgb(p.stroke_subtle))
                     .child(p.hint("暂无位置 · 请使用 Windows 定位或在下方手动输入坐标"))
             };
+            let status_meta = if let Some((_, at)) = v.state.cache {
+                format!("{status} · 上次定位 {}", time(Some(at), true))
+            } else {
+                status.to_string()
+            };
             body = body.child(
                 p.card()
                     .child(
@@ -3184,22 +3252,19 @@ impl Render for Panel {
                     .child(
                         row()
                             .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(status.to_string()),
-                            )
-                            .child(p.muted_badge(format!(
-                                "上次定位 {}",
-                                time(v.state.cache.map(|x| x.1), true)
-                            ))),
-                    )
-                    .child(
-                        row()
                             .gap(px(8.))
-                            .child(self.btn("使用 Windows 定位", Action::Geo, cx))
-                            .child(self.btn("清除缓存", Action::Send(Cmd::Clear), cx)),
+                            .child(p.hint(status_meta))
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(self.btn("使用 Windows 定位", Action::Geo, cx))
+                                    .child(self.btn_disabled(
+                                        "清除缓存",
+                                        Action::Send(Cmd::Clear),
+                                        v.state.cache.is_none() && !v.state.geo,
+                                        cx,
+                                    )),
+                            ),
                     ),
             );
             let fields = self.coords().coordinates(p, self.busy || has_confirm, cx);
@@ -3217,7 +3282,9 @@ impl Render for Panel {
                 left_actions = left_actions.child(self.btn("还原", Action::ResetCoords, cx));
             }
             let mut actions = row().justify_between().child(left_actions);
-            if let Ok(location) = values {
+            if (coords_dirty || pos.is_none())
+                && let Ok(location) = values
+            {
                 let solar = self.previews.get(
                     &now,
                     Plan {
@@ -3228,33 +3295,33 @@ impl Render for Panel {
                 );
                 let mut preview = row()
                     .gap(px(8.))
-                    .px(px(11.))
-                    .py(px(6.))
+                    .px(px(10.))
+                    .py(px(5.))
                     .rounded(px(7.))
-                    .bg(rgb(p.surface_alt))
+                    .bg(p.inset_bg())
                     .border_1()
-                    .border_color(rgb(p.stroke_subtle))
-                    .child(p.hint("本机时间"))
-                    .child(div().text_color(rgb(p.amber)).child(glyph('\u{e706}', 15.)))
+                    .border_color(p.inset_border())
+                    .child(p.hint("预览"))
+                    .child(div().text_color(rgb(p.amber)).child(glyph('\u{e706}', 14.)))
                     .child(
                         div()
                             .font_family("Segoe UI")
-                            .text_size(px(13.5))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(time(solar.today[0], false)),
                     )
-                    .child(div().text_color(rgb(p.night)).child(glyph('\u{e708}', 15.)))
+                    .child(div().text_color(rgb(p.night)).child(glyph('\u{e708}', 14.)))
                     .child(
                         div()
                             .font_family("Segoe UI")
-                            .text_size(px(13.5))
+                            .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(time(solar.today[1], false)),
                     );
                 if !self.compact
                     && let Some(span) = daylight_duration(&solar)
                 {
-                    preview = preview.child(p.muted_badge(span));
+                    preview = preview.child(p.soft_pill(span));
                 }
                 actions = actions.child(preview);
             }
@@ -3266,21 +3333,19 @@ impl Render for Panel {
                             section_header()
                                 .child(p.heading_tinted(
                                     '\u{e70f}',
-                                    "手动输入",
+                                    "手动坐标",
                                     p.accent_soft,
                                     p.accent,
                                 ))
                                 .when(coords_dirty, |r| {
-                                    r.child(p.badge(p.amber_soft, p.amber, "有未保存修改"))
+                                    r.child(p.badge(p.amber_soft, p.amber, "未保存"))
                                 }),
                         )
-                        .child(p.hint("南纬和西经填负数。可在任一框粘贴“纬度, 经度”。"))
+                        .child(p.hint("南纬、西经填负数，可在任一框粘贴“纬度, 经度”。"))
                         .child(fields)
                         .child(actions),
                 )
-                .child(
-                    p.hint("日出日落在本地计算。清除定位缓存会停用自动定位，手动坐标不受影响。"),
-                );
+                .child(p.hint("本机离线计算日出日落；清除定位缓存不影响手动坐标。"));
         } else if self.page == Page::Diagnostics {
             body = self.diagnostics(body, p, cx);
         } else {
@@ -3316,53 +3381,48 @@ impl Render for Panel {
                                         .gap(px(8.))
                                         .child(
                                             div()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(15.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_size(px(14.5))
                                                 .child("界面外观"),
                                         )
                                         .when(self.mica, |r| {
-                                            r.child(p.badge(p.accent_soft, p.accent, "Mica 云母"))
+                                            r.child(p.badge(p.accent_soft, p.accent, "Mica"))
                                         })
                                         .when(
                                             !self.mica && self.backdrop.blocked_by_transparency,
-                                            |r| r.child(p.muted_badge("系统透明未开启")),
+                                            |r| r.child(p.soft_pill("系统透明未开启")),
                                         ),
                                 )
-                                .child(p.hint("管理界面的浅色或深色主题")),
+                                .child(p.hint("管理界面的浅色或深色主题").text_size(px(12.5))),
                         ),
                 )
                 .child(themes);
             let login = section_header()
+                .child(p.setting_item(
+                    '\u{e7e8}',
+                    "登录时自动启动",
+                    "启动后驻留托盘，点击托盘图标打开面板",
+                ))
+                .child(startup);
+            let backup = section_header()
+                .child(p.setting_item(
+                    '\u{e8b7}',
+                    "配置备份",
+                    "导出或导入计划、外观与手动坐标（保留本机自启设置）",
+                ))
                 .child(
                     row()
-                        .gap(px(10.))
-                        .child(p.icon_badge('\u{e7e8}', p.accent_soft, p.accent))
-                        .child(
-                            col()
-                                .gap(px(1.))
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(15.5))
-                                        .child("登录时自动启动"),
-                                )
-                                .child(p.hint("启动后驻留托盘，点击托盘图标打开面板")),
-                        ),
-                )
-                .child(startup);
-            let backup_head = row()
-                .gap(px(10.))
-                .child(p.icon_badge('\u{e8b7}', p.accent_soft, p.accent))
+                        .gap(px(8.))
+                        .child(self.btn("导出配置", Action::Transfer(Transfer::Export), cx))
+                        .child(self.btn("导入配置", Action::Transfer(Transfer::Import), cx)),
+                );
+            let logs = section_header()
+                .child(p.setting_item('\u{e838}', "运行日志", "查看本机日志目录或导出合并日志文件"))
                 .child(
-                    col()
-                        .gap(px(1.))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(15.5))
-                                .child("配置备份"),
-                        )
-                        .child(p.hint("备份计划、外观和手动坐标。导入时保留本机自启与采样设置。")),
+                    row()
+                        .gap(px(8.))
+                        .child(self.btn("打开目录", Action::Logs, cx))
+                        .child(self.btn("导出日志", Action::Transfer(Transfer::Logs), cx)),
                 );
             let about = section_header()
                 .child(
@@ -3370,25 +3430,27 @@ impl Render for Panel {
                         col()
                             .gap(px(1.))
                             .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(15.5))
-                                    .child("关于晨昏线"),
+                                row()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_size(px(15.5))
+                                            .child("晨昏线 · LumenArc"),
+                                    )
+                                    .child(p.soft_pill(concat!(
+                                        "v",
+                                        env!("CARGO_PKG_VERSION"),
+                                        " · x64"
+                                    ))),
                             )
-                            .child(p.hint("Windows 11 浅深色、显示电源与外设自动化")),
+                            .child(
+                                p.hint("Windows 11 浅深色、显示电源与外设自动化")
+                                    .text_size(px(12.5)),
+                            ),
                     ),
                 )
-                .child(p.muted_badge(concat!(
-                    "LumenArc ",
-                    env!("CARGO_PKG_VERSION"),
-                    " · Windows x64"
-                )));
-            let actions = row()
-                .gap(px(8.))
-                .flex_wrap()
-                .child(self.btn("打开日志目录", Action::Logs, cx))
-                .child(self.btn("导出日志", Action::Transfer(Transfer::Logs), cx))
-                .child(self.danger_btn("退出晨昏线", Action::Send(Cmd::Quit), cx));
+                .child(self.btn("GitHub 仓库", Action::OpenLink(crate::updates::REPO), cx));
             let shortcuts = row()
                 .flex_wrap()
                 .gap(px(12.))
@@ -3434,63 +3496,45 @@ impl Render for Panel {
                         .child(p.kbd_hint("Esc"))
                         .child(p.hint("取消 / 关闭")),
                 );
+            let mut about_card = p
+                .card()
+                .gap(px(11.))
+                .child(about)
+                .child(p.rule())
+                .child(self.update_settings(p, cx))
+                .child(p.rule())
+                .child(
+                    row()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(self.btn(
+                            if self.shortcuts_open {
+                                "收起快捷键"
+                            } else {
+                                "快捷键"
+                            },
+                            Action::ToggleShortcuts,
+                            cx,
+                        ))
+                        .child(self.danger_btn("退出晨昏线", Action::Send(Cmd::Quit), cx)),
+                );
+            if self.shortcuts_open {
+                about_card = about_card.child(shortcuts);
+            }
             body = body
-                .child(p.card().child(appearance).child(p.rule()).child(login))
                 .child(
                     p.card()
-                        .gap(px(12.))
-                        .child(backup_head)
+                        .gap(px(11.))
+                        .child(appearance)
                         .child(p.rule())
-                        .child(
-                            row()
-                                .gap(px(8.))
-                                .child(self.btn("导出配置", Action::Transfer(Transfer::Export), cx))
-                                .child(self.btn(
-                                    "导入配置",
-                                    Action::Transfer(Transfer::Import),
-                                    cx,
-                                )),
-                        ),
+                        .child(login)
+                        .child(p.rule())
+                        .child(backup)
+                        .child(p.rule())
+                        .child(logs),
                 )
                 .child(self.safety_card(p, cx))
-                .child(
-                    p.card()
-                        .gap(px(12.))
-                        .child(about)
-                        .child(p.rule())
-                        .child(
-                            row()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    col()
-                                        .gap(px(3.))
-                                        .child(p.heading_tinted(
-                                            '\u{e71b}',
-                                            "GitHub 仓库",
-                                            p.accent_soft,
-                                            p.accent,
-                                        ))
-                                        .child(
-                                            p.hint(crate::updates::REPO).font_family("Segoe UI"),
-                                        ),
-                                )
-                                .child(self.btn(
-                                    "打开仓库",
-                                    Action::OpenLink(crate::updates::REPO),
-                                    cx,
-                                )),
-                        )
-                        .child(p.rule())
-                        .child(self.update_settings(p, cx)),
-                )
-                .child(
-                    p.card()
-                        .gap(px(12.))
-                        .child(shortcuts)
-                        .child(p.rule())
-                        .child(actions),
-                );
+                .child(about_card);
         }
         let message = if v.msg == crate::ipc::STATE_PENDING
             || v.msg.starts_with(crate::ipc::BACKUP_FALLBACK)
@@ -3666,9 +3710,9 @@ impl Render for Panel {
             } else if !message.is_empty() {
                 message
             } else if dirty {
-                "本页有未保存的更改"
+                "有未保存的更改"
             } else {
-                "本页已保存 · 24 小时制，正数延后，负数提前"
+                "已保存"
             };
             let text_tone = if invalid_plan || msg_error {
                 Some(p.danger)
@@ -4001,6 +4045,7 @@ pub fn run() {
                             activity_filter: 0,
                             rates_tab: false,
                             safety_details: false,
+                            shortcuts_open: false,
                             rate_drafts: Default::default(),
                             rate_editors: Default::default(),
                             peripheral_keys: Vec::new(),
@@ -4341,6 +4386,36 @@ mod status_tests {
         assert_ne!(
             badge_tooltip(NavBadge::Update),
             badge_tooltip(NavBadge::Active)
+        );
+    }
+    #[test]
+    fn header_status_action_routes_actionable_states() {
+        use super::{Action, ButtonStyle, action_fingerprint, header_status_action};
+        assert!(header_status_action(false, true, None, false, false).is_none());
+        assert!(matches!(
+            header_status_action(false, false, None, false, false),
+            Some((Action::Connect, _))
+        ));
+        assert!(matches!(
+            header_status_action(true, false, Some(1), true, true),
+            Some((Action::Page(Page::Standby), _))
+        ));
+        assert!(matches!(
+            header_status_action(true, false, None, true, true),
+            Some((Action::Page(Page::Diagnostics), _))
+        ));
+        assert!(matches!(
+            header_status_action(true, false, None, false, true),
+            Some((Action::ToggleAutomation(false), _))
+        ));
+        assert!(header_status_action(true, false, None, false, false).is_none());
+        assert_eq!(
+            action_fingerprint(&Action::ToggleShortcuts, ButtonStyle::Standard, "快捷键"),
+            action_fingerprint(
+                &Action::ToggleShortcuts,
+                ButtonStyle::Standard,
+                "收起快捷键"
+            )
         );
     }
 }

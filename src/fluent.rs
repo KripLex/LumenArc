@@ -239,18 +239,22 @@ impl Palette {
     }
 
     pub fn inset_bg(self) -> Hsla {
-        if self.mica {
-            rgba(if self.is_dark { 0xffffff09 } else { 0xf2f5facc }).into()
+        if self.high_contrast {
+            rgb(self.surface_alt).into()
+        } else if self.mica {
+            rgba(if self.is_dark { 0xffffff07 } else { 0x0f172a07 }).into()
         } else {
             rgb(self.surface_alt).into()
         }
     }
 
     pub fn inset_border(self) -> Hsla {
-        if self.mica {
-            rgba(if self.is_dark { 0xffffff10 } else { 0x0f172a0f }).into()
-        } else {
+        if self.high_contrast {
             rgb(self.stroke_subtle).into()
+        } else if self.mica {
+            rgba(if self.is_dark { 0xffffff0c } else { 0x0f172a0b }).into()
+        } else {
+            rgba(if self.is_dark { 0xffffff0f } else { 0x0f172a0e }).into()
         }
     }
 
@@ -304,9 +308,9 @@ impl Palette {
     pub fn inset_panel(self) -> Div {
         col()
             .flex_none()
-            .px(px(13.))
-            .py(px(11.))
-            .gap(px(9.))
+            .px(px(12.))
+            .py(px(10.))
+            .gap(px(8.))
             .rounded(px(8.))
             .bg(self.inset_bg())
             .border_1()
@@ -499,7 +503,7 @@ impl Palette {
         div()
             .w_full()
             .flex_none()
-            .h(px(6.))
+            .h(px(5.))
             .rounded_full()
             .bg(rgb(self.track))
             .overflow_hidden()
@@ -509,6 +513,39 @@ impl Palette {
                     .w(relative(clamped))
                     .rounded_full()
                     .bg(rgb(fill_rgb)),
+            )
+    }
+
+    pub fn soft_pill(self, text: impl Into<String>) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .px(px(8.))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(self.inset_bg())
+            .text_size(px(11.5))
+            .text_color(rgb(self.muted))
+            .child(text.into())
+    }
+
+    pub fn setting_item(self, code: char, title: &'static str, subtitle: &'static str) -> Div {
+        row()
+            .gap(px(10.))
+            .child(self.icon_badge(code, self.accent_soft, self.accent))
+            .child(
+                col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(14.5))
+                            .text_color(rgb(self.ink))
+                            .child(title),
+                    )
+                    .child(self.hint(subtitle).text_size(px(12.5))),
             )
     }
 

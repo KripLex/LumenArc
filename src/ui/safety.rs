@@ -19,9 +19,23 @@ impl Panel {
                 .font_family("Segoe UI"),
             );
         }
-        let policy_panel = p
-            .inset_panel()
-            .gap(px(10.))
+        let mut card = p
+            .card()
+            .gap(px(11.))
+            .child(
+                section_header()
+                    .child(p.heading_tinted('\u{ea18}', "调节安全", p.accent_soft, p.accent))
+                    .child(self.btn(
+                        if self.safety_details {
+                            "收起验证记录"
+                        } else {
+                            "查看已验证参数"
+                        },
+                        Action::SafetyDetails,
+                        cx,
+                    )),
+            )
+            .child(p.rule())
             .child(
                 row()
                     .justify_between()
@@ -34,9 +48,12 @@ impl Panel {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(px(13.5))
                                     .text_color(rgb(p.ink))
-                                    .child("自动回退时间"),
+                                    .child("自动回退倒计时"),
                             )
-                            .child(p.hint("试用新刷新率或极低亮度时，超时未确认将自动恢复原值")),
+                            .child(
+                                p.hint("试用新刷新率或极低亮度超时未确认时恢复原值")
+                                    .text_size(px(12.5)),
+                            ),
                     )
                     .child(delays),
             )
@@ -53,9 +70,9 @@ impl Panel {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_size(px(13.5))
                                     .text_color(rgb(p.ink))
-                                    .child("极低亮度手动确认（10% 及以下）"),
+                                    .child("极低亮度手动确认（≤10%）"),
                             )
-                            .child(p.hint("手动首次试用极低亮度前需要确认，防止屏幕过暗")),
+                            .child(p.hint("手动首次试用极低亮度前需要确认").text_size(px(12.5))),
                     )
                     .child(self.toggle_btn(
                         if settings.confirm_low {
@@ -83,9 +100,10 @@ impl Panel {
                                     .text_color(rgb(p.ink))
                                     .child("极低亮度自动计划限制"),
                             )
-                            .child(p.hint(
-                                "仅使用已验证档位，跳过未验证的极低亮度；可在「显示参数 → 屏幕亮度」中试用",
-                            )),
+                            .child(
+                                p.hint("自动计划仅使用已验证档位，未验证档位需先试用")
+                                    .text_size(px(12.5)),
+                            ),
                     )
                     .child(self.toggle_btn(
                         if settings.verified_only {
@@ -98,26 +116,6 @@ impl Panel {
                         cx,
                     )),
             );
-
-        let mut card = p
-            .card()
-            .gap(px(12.))
-            .child(
-                section_header().child(p.heading_tinted('\u{ea18}', "调节安全", p.accent_soft, p.accent))
-                    .child(self.btn(
-                        if self.safety_details {
-                            "收起验证记录"
-                        } else {
-                            "查看已验证参数"
-                        },
-                        Action::SafetyDetails,
-                        cx,
-                    )),
-            )
-            .child(p.hint(
-                "颜色、常规亮度和电源模式直接生效；新刷新率始终需要确认；导入覆盖和恢复原值会先列出影响。",
-            ))
-            .child(policy_panel);
         if !self.safety_details {
             return card;
         }
