@@ -30,6 +30,10 @@ pub struct Updates {
     retry_at: i64,
 }
 
+// Offline fixtures remain the default for isolated regression tests.
+pub(super) fn online_test() -> bool {
+    cfg!(debug_assertions) && crate::sandbox() && crate::dir().join("test-online-update").is_file()
+}
 fn stable(tag: &str) -> Option<Version> {
     if tag.len() > 64 {
         return None;
@@ -92,7 +96,11 @@ impl Updates {
         if std::thread::Builder::new()
             .name("release-check".into())
             .spawn(move || {
-                let result = if crate::sandbox() { None } else { fetch() };
+                let result = if crate::sandbox() && !online_test() {
+                    None
+                } else {
+                    fetch()
+                };
                 let _ = tx.send((Cmd::UpdateResult(result), None));
             })
             .is_err()

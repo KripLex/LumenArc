@@ -1,4 +1,4 @@
-﻿param([string]$Binary,[string]$UpdateNext,[switch]$Adapters,[switch]$Peripherals,[switch]$RefreshRate,[switch]$SupplyOnly,[switch]$Safety,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery,[switch]$Power,[switch]$Dashboard,[switch]$DisplayChanges,[switch]$Interaction,[switch]$Uninstall)
+﻿param([string]$Binary,[string]$UpdateNext,[switch]$OnlineUpdate,[switch]$Adapters,[switch]$Peripherals,[switch]$RefreshRate,[switch]$SupplyOnly,[switch]$Safety,[switch]$Support,[switch]$Reconnect,[switch]$P2,[switch]$P3,[switch]$Recovery,[switch]$Power,[switch]$Dashboard,[switch]$DisplayChanges,[switch]$Interaction,[switch]$Uninstall)
 $binaryPath=if ($Binary) { (Resolve-Path -LiteralPath $Binary -ErrorAction Stop).Path }
 . "$PSScriptRoot/../common/test-host.ps1" -Suite ui
 . "$PSScriptRoot/../common/test-artifact.ps1"
@@ -159,9 +159,13 @@ if($UpdateNext){
   $release=(New-Item -ItemType Directory "$d/mock-release").FullName
   Copy-Item $exe "$app/LumenArc.exe"
   $exe="$app\LumenArc.exe"
-  Copy-Item $UpdateNext "$release/LumenArc.exe"
-  $expected=(Get-FileHash "$release/LumenArc.exe").Hash
-  "$expected  LumenArc.exe" | Set-Content "$release/SHA256SUMS.txt"
+  if($OnlineUpdate){
+    [IO.File]::WriteAllText("$d/test-online-update",'1')
+    [IO.File]::WriteAllText("$d/test-interrupt-download",'1')
+    [IO.File]::WriteAllText("$d/test-download-timeout",'1')
+  }else{Copy-Item $UpdateNext "$release/LumenArc.exe"}
+  $expected=(Get-FileHash $UpdateNext).Hash
+  if(!$OnlineUpdate){"$expected  LumenArc.exe" | Set-Content "$release/SHA256SUMS.txt"}
   @{automatic=$false;latest=$new;checked=1797856416;checking=$false;failed=$false} | ConvertTo-Json | Set-Content "$d/updates.json"
 }
 if($Adapters){
@@ -306,7 +310,28 @@ try {
    if(Get-ChildItem $app -Force -Filter '.lumenarc-update-*'){throw 'Updating without confirmation'}
    Send-WindowClick 640 $updateY
    Send-WindowKey 13
-   if(!$ui.WaitForExit(60000)){Save-WindowImage handoff-error;throw 'Update handoff timed out'}
+   if($OnlineUpdate){
+     function Wait-UpdateLog([string]$Pattern){
+       $timer=[Diagnostics.Stopwatch]::StartNew()
+       while(!(Select-String "$d/lumenarc.log" -Quiet -Pattern $Pattern)){
+         if($ui.HasExited -or $timer.Elapsed.TotalSeconds -gt 90){throw "Missing update event $Pattern"}
+         Start-Sleep -Milliseconds 60
+       }
+     }
+     Wait-UpdateLog '未完成：更新包下载失败'
+     Save-WindowImage update-failed
+     if(@(Select-String "$d/lumenarc.log" -Pattern 'LumenArc.exe 第.*失败.*12002').Count -ne 4 -or
+        (Get-ChildItem $app -Force -Filter '.lumenarc-update-*') -or
+        (Get-FileHash $exe).Hash -ne (Get-FileHash $binaryPath).Hash){throw 'Retry limit or cleanup'}
+     Remove-Item -LiteralPath "$d/test-download-timeout"
+     Send-WindowClick 615 $updateY
+     Send-WindowKey 13
+     Wait-UpdateLog '测试：已接收部分更新包'
+     Save-WindowImage update-progress
+     Wait-UpdateLog '模拟中断'
+     Save-WindowImage update-retry
+   }
+   if(!$ui.WaitForExit(120000)){Save-WindowImage handoff-error;throw 'Update handoff timed out'}
    for($i=0;$i -lt 750 -and !(Test-Path "$d/update-result.txt");$i++){Start-Sleep -Milliseconds 100}
    Start-Sleep -Seconds 1
    if((Get-Content "$d/update-result.txt" -Raw) -ne '更新成功' -or (Get-FileHash $exe).Hash -ne $expected){throw 'Update failed'}
@@ -317,6 +342,11 @@ try {
    $hostProcess=Get-Process -Id $newOwner
    Test-TrayHost
    if(!(Invoke-LumenArcProbe Get).started){throw 'Missing new host'}
+   if($OnlineUpdate){
+     $log=Get-Content "$d/lumenarc.log" -Raw
+     if($log -notmatch '模拟中断' -or $log -notmatch 'HTTP (206|200) 请求起点=[1-9]' -or $log -match 'https://'){throw 'Missing retry or signed URL in log'}
+     'PASS online interrupted download and retry'
+   }
    'PASS settings update, cancel, confirm, restart and tray'
    return
  }

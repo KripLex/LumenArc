@@ -2,7 +2,7 @@
 # Supply two trusted builds with distinct product versions. All data, registry
 # entries, shortcuts, IPC and hardware are isolated from the user's session.
 param([Parameter(Mandatory)][string]$Current,[Parameter(Mandatory)][string]$Next,
-      [switch]$Installed,[string]$Compiler="$PSScriptRoot/../../target/inno-tools/compiler/ISCC.exe")
+      [switch]$Installed,[switch]$Online,[string]$Compiler="$PSScriptRoot/../../target/inno-tools/compiler/ISCC.exe")
 . "$PSScriptRoot/../common/test-host.ps1" -Suite smoke
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $old=(Get-Item $Current).VersionInfo.ProductVersion
@@ -38,7 +38,7 @@ function Invoke-TestUpdate($Version,[switch]$Reject,[switch]$Rollback){
     $result="$d/update-result.txt"
     if(Test-Path $result){Remove-Item -LiteralPath $result}
     $p=Start-Process $exe -ArgumentList '--test-update',$Version -WindowStyle Hidden -PassThru
-    if(!$p.WaitForExit(75000) -or ($p.ExitCode -ne 0) -ne $Reject.IsPresent){
+    if(!$p.WaitForExit($(if($Online){1900000}else{75000})) -or ($p.ExitCode -ne 0) -ne $Reject.IsPresent){
         throw "Handoff error $(Get-Content "$d/test-update.txt" -Raw)"
     }
     if(!$Reject){
@@ -54,7 +54,9 @@ function Invoke-TestUpdate($Version,[switch]$Reject,[switch]$Rollback){
         $wantVersion=if($before){$old}else{$new}
         if((Get-ItemPropertyValue $uninstall DisplayVersion) -ne $wantVersion){throw 'Wrong installed version'}
         foreach($file in 'LICENSE','NOTICE','LICENSE-LUCIDE','LumenArc-source.zip'){
-            if((Get-Content "$app/$file" -Raw) -ne $wantVersion){throw "Wrong $file"}
+            if($Online){
+                if(!(Test-Path "$app/$file") -or (Get-Item "$app/$file").Length -le $old.Length){throw "Missing updated $file"}
+            }elseif((Get-Content "$app/$file" -Raw) -ne $wantVersion){throw "Wrong $file"}
         }
         if((Get-FileHash "$app/unins000.exe").Hash -ne $uninstaller -or !(Test-Path "$d/Menu/*.lnk")){throw 'Uninstaller or shortcut changed'}
     }
@@ -69,14 +71,14 @@ try {
     if($Installed){
         if(Test-Path $uninstall){throw 'Unexpected registry key'}
         New-TestInstaller $Current $old
-        New-TestInstaller $Next $new
+        if(!$Online){New-TestInstaller $Next $new}
         $p=Start-Process "$release/LumenArc-$old-Setup-x64.exe" -ArgumentList '/VERYSILENT /NORESTART /SP- /SUPPRESSMSGBOXES' -WindowStyle Hidden -PassThru -Wait
         if($p.ExitCode -or (Get-FileHash $exe).Hash -ne $hash){throw 'Install failed'}
         [IO.File]::WriteAllText("$d/mock-install-id",$id)
         $uninstaller=(Get-FileHash "$app/unins000.exe").Hash
     }else{
         Copy-Item $Current $exe
-        Copy-Item $Next "$release/LumenArc.exe"
+        if(!$Online){Copy-Item $Next "$release/LumenArc.exe"}
     }
     [IO.File]::WriteAllText("$app/user.txt",'preserve')
     Start-LumenArcHost
@@ -94,6 +96,20 @@ try {
         [IO.File]::WriteAllText("$d/mock-timeout-delay-ms",'0')
         'PASS running task and mismatched host block exit'
     }finally{$guard.Dispose()}
+    if($Online){
+        [IO.File]::WriteAllText("$d/test-online-update",'1')
+        $null=Invoke-LumenArcProbe CheckUpdate
+        $timer=[Diagnostics.Stopwatch]::StartNew()
+        do {
+            Start-Sleep -Milliseconds 250
+            $state=(Invoke-LumenArcProbe Get).updates
+        }while($state.checking -and $timer.Elapsed.TotalSeconds -lt 45)
+        if($state.failed -or $state.latest -ne $new){throw 'Unexpected live release'}
+        Invoke-TestUpdate $new
+        if(!(Select-String "$d/lumenarc.log" -Quiet -Pattern '更新响应 .* HTTP 200')){throw 'Missing network evidence'}
+        "PASS online $old -> $new installed=$Installed hash=$nextHash"
+        return
+    }
     $sums="$release/SHA256SUMS.txt"
     Invoke-TestUpdate $old -Reject
     Invoke-TestUpdate $new -Reject

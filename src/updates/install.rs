@@ -1,5 +1,6 @@
 //! Update coordination. The UI downloads before shutdown. A copy of the
 //! running executable owns the transaction until both new processes are ready.
+pub use super::download::Progress;
 use super::{download, stable};
 use crate::ipc::{Cmd, call};
 use anyhow::{Context, Result, bail, ensure};
@@ -143,13 +144,13 @@ fn copy_checked(src: &Path, dst: &Path) -> Result<()> {
     ensure!(digest(src)? == digest(dst)?);
     Ok(())
 }
-fn asset(v: &str, name: &str, limit: usize) -> Result<Vec<u8>> {
-    if crate::sandbox() {
+fn asset(v: &str, name: &str, limit: usize, progress: &impl Fn(Progress)) -> Result<Vec<u8>> {
+    if crate::sandbox() && !super::online_test() {
         let bytes = fs::read(crate::dir().join("mock-release").join(name))?;
         ensure!(bytes.len() <= limit);
         return Ok(bytes);
     }
-    download::get(v, name, limit)
+    download::get(v, name, limit, progress)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,7 +182,7 @@ fn prepare(
     exe: &Path,
     v: &str,
     installed: bool,
-    progress: &impl Fn(&str),
+    progress: &impl Fn(Progress),
 ) -> Result<Plan> {
     ensure!(newer(v), "更新版本无效");
     let mut plan = Plan {
@@ -196,13 +197,13 @@ fn prepare(
         app_hash: String::new(),
     };
     let name = plan.payload();
-    progress("正在下载校验清单…");
-    let sums = asset(v, SUMS, 65536).context("无法获取校验清单，请检查网络或手动下载")?;
+    progress(Progress::message("正在下载校验清单…"));
+    let sums = asset(v, SUMS, 65536, progress)?;
     plan.app_hash = checksum(&sums, APP).context("缺少有效的主程序校验值")?;
     plan.payload_hash = checksum(&sums, &name).context("缺少对应版本的校验值，请手动下载")?;
-    progress("正在下载更新包…");
-    let bytes = asset(v, &name, MAX).context("更新包下载失败，请稍后重试")?;
-    progress("正在校验更新包…");
+    progress(Progress::message("正在下载更新包…"));
+    let bytes = asset(v, &name, MAX, progress)?;
+    progress(Progress::message("正在校验更新包…"));
     ensure!(
         hex(&Sha256::digest(&bytes)) == plan.payload_hash,
         "更新包 SHA-256 校验失败，未安装"
@@ -211,7 +212,22 @@ fn prepare(
     copy_checked(exe, &stage.join("updater.exe"))?;
     Ok(plan)
 }
-pub fn begin(v: &str, expected: &str, progress: impl Fn(&str)) -> Result<()> {
+pub fn browser_url(v: &str, installed: bool) -> Result<String> {
+    ensure!(newer(v), "更新版本无效");
+    let name = if installed {
+        format!("LumenArc-{v}-Setup-x64.exe")
+    } else {
+        format!("LumenArc-{v}-windows-x64.zip")
+    };
+    Ok(format!("{}/releases/download/v{v}/{name}", super::REPO))
+}
+pub fn begin(v: &str, expected: &str, progress: impl Fn(Progress)) -> Result<()> {
+    ensure!(newer(v), "更新版本无效");
+    crate::background::log(&format!("开始更新 {VERSION} → {v} {expected}"));
+    start(v, expected, progress)
+        .inspect_err(|e| crate::background::log(&format!("更新 v{v} 未完成：{e:#}")))
+}
+fn start(v: &str, expected: &str, progress: impl Fn(Progress)) -> Result<()> {
     let exe = std::env::current_exe()?;
     if crate::sandbox() {
         ensure!(
@@ -228,7 +244,7 @@ pub fn begin(v: &str, expected: &str, progress: impl Fn(&str)) -> Result<()> {
     fs::create_dir(&stage).context("程序目录不可写，请手动更新")?;
     let result = (|| {
         let plan = prepare(&stage, &exe, v, expected == "安装版", &progress)?;
-        progress("正在等待设备任务结束…");
+        progress(Progress::message("正在等待设备任务结束…"));
         let mut worker = Command::new(stage.join("updater.exe"))
             .arg("--update-worker")
             .stdin(Stdio::piped())
@@ -630,7 +646,7 @@ pub fn worker() -> Result<()> {
         if crate::sandbox() {
             let _ = fs::write(crate::dir().join("test-worker-error.txt"), format!("{e:#}"));
         }
-        crate::background::log("更新未完成，请核对更新结果");
+        crate::background::log(&format!("更新进程未完成：{e:#}"));
     }
     if !stage.join("restore-failed").exists() {
         let _ = fs::remove_file(stage.join(plan.payload()));
@@ -666,6 +682,23 @@ pub fn last_result() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn browser_downloads_match_release_assets() {
+        let v = "999.0.0";
+        assert!(
+            browser_url(v, true)
+                .unwrap()
+                .ends_with("/v999.0.0/LumenArc-999.0.0-Setup-x64.exe")
+        );
+        assert!(
+            browser_url(v, false)
+                .unwrap()
+                .ends_with("/v999.0.0/LumenArc-999.0.0-windows-x64.zip")
+        );
+        for invalid in ["1.2.3/other", "999.0.0+extra", "999.0.0?x", VERSION] {
+            assert!(browser_url(invalid, true).is_err());
+        }
+    }
     #[test]
     fn unresponsive_child_is_reaped() {
         use std::os::windows::process::CommandExt;

@@ -190,6 +190,7 @@ enum Action {
     AdapterGuide,
     Update,
     OpenLink(&'static str),
+    BrowserDownload,
     PeripheralDraft(usize, Option<crate::peripherals::Rule>),
     SaveAllPeripherals,
     UndoAllPeripherals,
@@ -330,6 +331,8 @@ struct Panel {
     coords: Option<Coordinates>,
     previews: previews::Previews,
     note: String,
+    download: Option<crate::updates::install::Progress>,
+    failed_update: Option<String>,
     dark: bool,
     mica: bool,
     high_contrast: bool,
@@ -1148,16 +1151,18 @@ impl Panel {
     }
     fn install_update(&mut self, v: String, kind: String, cx: &mut Context<Self>) {
         self.begin_exclusive();
+        self.failed_update = None;
+        let version = v.clone();
         cx.spawn(async move |this, cx| {
-            let (tx, rx) = async_channel::unbounded::<String>();
+            let (tx, rx) = async_channel::unbounded::<crate::updates::install::Progress>();
             let task = cx.background_executor().spawn(async move {
                 crate::updates::install::begin(&v, &kind, |text| {
-                    let _ = tx.try_send(text.into());
+                    let _ = tx.try_send(text);
                 })
             });
             while let Ok(note) = rx.recv().await {
                 let _ = this.update(cx, |s, cx| {
-                    s.note = note;
+                    s.download = Some(note);
                     cx.notify()
                 });
             }
@@ -1166,6 +1171,8 @@ impl Panel {
                 Ok(()) => cx.quit(),
                 Err(e) => {
                     s.busy = false;
+                    s.download = None;
+                    s.failed_update = Some(version);
                     s.note = format!("更新未完成 · {e}");
                     cx.notify()
                 }
@@ -1194,6 +1201,7 @@ impl Panel {
                     | Action::ActivityFilter(_)
                     | Action::DismissNote
                     | Action::OpenLink(_)
+                    | Action::BrowserDownload
                     | Action::AdapterFolder
                     | Action::AdapterGuide
                     | Action::Logs
@@ -1475,6 +1483,16 @@ impl Panel {
                 }
             }
             Action::OpenLink(url) => cx.open_url(url),
+            Action::BrowserDownload => {
+                if let Some(v) = self.v.updates.available() {
+                    match crate::updates::install::channel()
+                        .and_then(|kind| crate::updates::install::browser_url(v, kind == "安装版"))
+                    {
+                        Ok(url) => cx.open_url(&url),
+                        Err(_) => cx.open_url(crate::updates::RELEASES),
+                    }
+                }
+            }
             Action::Send(c) => self.send(c, cx),
             Action::Mode(i, m) => {
                 self.draft.plans[i].mode = m;
@@ -1656,13 +1674,26 @@ impl Panel {
                     .text_color(rgb(p.amber)),
             );
         }
-        let mut buttons = row().gap(px(8.));
-        if u.available().is_some() {
+        let mut buttons = row().flex_wrap().gap(px(8.));
+        if let Some(tag) = u.available() {
+            let retry = self.failed_update.as_deref() == Some(tag);
             if !u.checking {
-                buttons = buttons.child(self.primary_btn("立即更新", Action::Update, false, cx));
+                buttons = buttons.child(self.primary_btn(
+                    if retry {
+                        "重新下载"
+                    } else {
+                        "立即更新"
+                    },
+                    Action::Update,
+                    false,
+                    cx,
+                ));
             }
-            buttons =
-                buttons.child(self.btn("查看新版", Action::OpenLink(crate::updates::RELEASES), cx));
+            buttons = buttons.child(if retry {
+                self.btn("浏览器下载", Action::BrowserDownload, cx)
+            } else {
+                self.btn("查看新版", Action::OpenLink(crate::updates::RELEASES), cx)
+            });
         }
         if !u.checking {
             buttons = buttons.child(self.btn("立即检查", Action::Send(Cmd::CheckUpdate), cx));
@@ -3510,7 +3541,39 @@ impl Render for Panel {
         } else if peripheral_footer {
             content = content.child(self.peripheral_footer(p, pad, message, cx));
         }
-        if !has_sticky_footer && !message.is_empty() {
+        if let Some(download) = &self.download {
+            content = content.child(
+                col()
+                    .flex_none()
+                    .px(px(20.))
+                    .py(px(12.))
+                    .gap(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(p.stroke))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(rgb(p.accent))
+                            .child(download.text.clone()),
+                    )
+                    .when_some(download.fraction, |row, fraction| {
+                        row.child(
+                            div()
+                                .w_full()
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(rgb(p.stroke))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .rounded_full()
+                                        .w(relative(fraction))
+                                        .bg(rgb(p.accent)),
+                                ),
+                        )
+                    }),
+            );
+        } else if !has_sticky_footer && !message.is_empty() {
             let (icon, tone_color, emphasize) = if is_error_message(message) {
                 ('\u{e783}', p.danger, true)
             } else if is_warning_message(message) {
@@ -3965,6 +4028,8 @@ pub fn run() {
                             return_focus: None,
                             samples,
                             opened,
+                            download: None,
+                            failed_update: None,
                             note: if updating {
                                 String::new()
                             } else {
