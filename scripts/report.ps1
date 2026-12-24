@@ -33,7 +33,7 @@ foreach($kind in 'host','ui'){
     $first=$data[0];$last=$data[-1]
     $cpuTicks=0.0;$seconds=0.0;$gaps=0
     $previous=$null
-    $fixes=@{}
+    $baselines=@{}
     $pairs=foreach($row in $data){
       if(!$row.event -or $row.event -in 'legacy','host_start','ui_open','periodic','enabled'){
         if($row.event -eq 'enabled'){$previous=$null}
@@ -47,9 +47,10 @@ foreach($kind in 'host','ui'){
         $previous=$row
       }
       if($null -eq $row.request){continue}
-      $key=[string]$row.request
-      if($row.event -eq 'location_begin'){$fixes[$key]=$row;continue}
-      $before=$fixes[$key]
+      # Location and theme request numbers are independent within a process.
+      $key=($row.event -split '_',2)[0]+':'+$row.request
+      if($row.event -in 'location_begin','theme_before'){$baselines[$key]=$row;continue}
+      $before=$baselines[$key]
       if(!$before){continue}
       [pscustomobject]@{Request=$row.request;At=Get-SampleTime $row;Event=$row.event
         Before=$before.handles;After=$row.handles;Delta=([long]$row.handles-[long]$before.handles)
@@ -60,6 +61,7 @@ foreach($kind in 'host','ui'){
     $periodic=@($data|Where-Object {$_.event -eq 'periodic' -or !$_.event -or $_.event -eq 'legacy'})
     $threadCounts=@($data|ForEach-Object {if($null -ne $_.resources.threads){$_.resources.threads}})
     $settled=@($pairs|Where-Object Event -eq 'location_settled')
+    $themeSettled=@($pairs|Where-Object Event -eq 'theme_settled')
     $status=if($last.event -in 'ui_close','host_exit'){'close recorded'}elseif(!$last.event -or $last.event -eq 'legacy'){'legacy'}else{'no closing sample'}
     [pscustomobject]@{
       Process=$kind;PID=$first.pid;Version=($first.version -join '.')
@@ -72,6 +74,10 @@ foreach($kind in 'host','ui'){
       KindChanges=Get-KindChange $first $last
       MaxThreads=if($threadCounts.Count){($threadCounts|Measure-Object -Maximum).Maximum}
       LastUSER=$last.resources.user;LastGDI=$last.resources.gdi
+      ThemeAttempts=@($data|Where-Object event -eq 'theme_before').Count
+      ThemeErrors=@($data|Where-Object event -eq 'theme_failed').Count
+      ThemeSettledPairs=$themeSettled.Count
+      LastThemeSettledDelta=if($themeSettled.Count){$themeSettled[-1].Delta}
       LocationAttempts=@($data|Where-Object event -eq 'location_begin').Count
       LocationErrors=@($data|Where-Object {$_.event -in 'location_denied','location_error','location_failed','location_timeout'}).Count
       SettledPairs=$settled.Count

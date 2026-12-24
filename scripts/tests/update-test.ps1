@@ -142,6 +142,20 @@ try {
     Invoke-TestUpdate $wrong -Rollback
     if((Get-Content "$d/test-worker-error.txt" -Raw) -notmatch '版本不匹配'){throw 'Expected candidate version failure'}
     Invoke-TestUpdate $new
+    # A rejected candidate may have logged a window before the successful handoff.
+    $opened=Select-String -Path "$d/lumenarc.log" -Pattern 'pid=(\d+)\] 管理窗口打开' | Select-Object -Last 1
+    $uiId=[int]$opened.Matches[0].Groups[1].Value
+    for($i=0;$i -lt 60;$i++){
+        $rows=@(if(Test-Path "$d/ui.jsonl"){
+            Get-Content "$d/ui.jsonl" | ConvertFrom-Json | Where-Object pid -eq $uiId
+        })
+        if($rows.event -contains 'ui_ready'){break}
+        Start-Sleep -Milliseconds 100
+    }
+    if(($rows.event -join ',') -ne 'ui_open,ui_ready' -or
+       ($rows[0].version -join '.') -ne $new -or
+       $rows[1].at_ms-$rows[0].at_ms -lt 450){throw 'Missing or duplicate startup samples after update'}
+    "PASS upgraded window sampling"
 } finally {
     try {
         if(Get-Process | Where-Object {$_.Path -eq $exe}){

@@ -293,6 +293,7 @@ struct Pending {
 struct Panel {
     loading: bool,
     poll_task: Option<Task<()>>,
+    sampling_task: Option<Task<()>>,
     save_queue: std::collections::VecDeque<Cmd>,
     peripheral_keys: Vec<String>,
     missing_drafts: std::collections::BTreeMap<String, [Option<crate::peripherals::Rule>; 2]>,
@@ -748,6 +749,68 @@ pub(super) struct FooterStatus<'a> {
     pub show_kbd: bool,
 }
 impl Panel {
+    // Startup can finish via the initial request, a poll, or the upgrade dashboard scan.
+    fn accept_view(&mut self, v: View, cx: &mut Context<Self>) {
+        let first = self.v.started == 0;
+        let changed = self.v.cfg.sampling != v.cfg.sampling;
+        self.v = v;
+        if self.v.started != 0 && (first || changed) {
+            self.sync_sampling(first, cx);
+        }
+    }
+
+    fn sync_sampling(&mut self, first: bool, cx: &mut Context<Self>) {
+        // Dropping the old task cancels both the ready timer and periodic sampling.
+        self.sampling_task = None;
+        let now = jiff::Timestamp::now().as_second();
+        if !self.v.cfg.sampling {
+            self.samples.record(false, now, "ui", self.page as u8);
+            return;
+        }
+        if first {
+            self.samples.start("ui", now, SampleEvent::UiOpen);
+        } else {
+            self.samples.record(true, now, "ui", self.page as u8);
+        }
+        self.sampling_task = Some(cx.spawn(async move |this, cx| {
+            let mut ready = first;
+            loop {
+                let delay = if ready {
+                    Duration::from_millis(500)
+                } else {
+                    Duration::from_secs(300)
+                };
+                cx.background_executor().timer(delay).await;
+                if this
+                    .update(cx, |s, cx| {
+                        if !s.v.cfg.sampling {
+                            return;
+                        }
+                        let failed = s.samples.failed;
+                        if ready {
+                            s.samples
+                                .event("ui", s.page as u8, SampleEvent::UiReady, None);
+                        } else {
+                            s.samples.record(
+                                true,
+                                jiff::Timestamp::now().as_second(),
+                                "ui",
+                                s.page as u8,
+                            );
+                        }
+                        if failed != s.samples.failed {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                ready = false;
+            }
+        }));
+    }
+
     fn refresh_backdrop(&mut self) -> bool {
         let next = crate::shell::backdrop_state();
         if self.backdrop != next {
@@ -981,7 +1044,7 @@ impl Panel {
                             s.follow_tray(&v);
                             s.connected = true;
                             minute = now;
-                            s.v = v;
+                            s.accept_view(v, cx);
                             if rescan && s.page.monitors() {
                                 s.send(Cmd::EnsurePowerScan, cx);
                             }
@@ -1058,7 +1121,7 @@ impl Panel {
                         }
                         s.connected = true;
                         s.follow_tray(&v);
-                        s.v = v;
+                        s.accept_view(v, cx);
                         if rescan && s.page.monitors() {
                             s.send(Cmd::EnsurePowerScan, cx);
                         } else if probe {
@@ -1144,16 +1207,8 @@ impl Panel {
                         if crate::ipc::config_saved(&v.msg) {
                             s.saved(effect, edits, &v.cfg);
                         }
-                        if s.v.cfg.sampling != v.cfg.sampling {
-                            s.samples.record(
-                                v.cfg.sampling,
-                                jiff::Timestamp::now().as_second(),
-                                "ui",
-                                s.page as u8,
-                            );
-                        }
                         s.follow_tray(&v);
-                        s.v = v;
+                        s.accept_view(v, cx);
                         // A transport receipt can also contain a business rejection.
                         if !s.save_queue.is_empty()
                             && submitted_device.is_some_and(|(hash, slot, rule)| {
@@ -3998,65 +4053,26 @@ pub fn run() {
                         .detach();
                         let opened = std::time::Instant::now();
                         crate::background::log("管理窗口打开");
-                        let mut samples = crate::diagnostics::Recorder::default();
-                        if v.cfg.sampling {
-                            samples.start(
-                                "ui",
-                                jiff::Timestamp::now().as_second(),
-                                SampleEvent::UiOpen,
-                            );
-                        }
                         w.on_window_should_close(cx, move |w, cx| {
                             let quit = crate::shell::take_quit(w);
                             panel
                                 .update(cx, |s, cx| s.allow_close(quit, cx))
                                 .unwrap_or(true)
                         });
-                        cx.spawn(async move |this, cx| {
-                            cx.background_executor()
-                                .timer(Duration::from_millis(500))
-                                .await;
-                            let mut first = true;
-                            loop {
-                                if this
-                                    .update(cx, |s, cx| {
-                                        if first && updating {
-                                            crate::updates::install::gate();
-                                            s.busy = false;
-                                            s.note = "更新成功".into();
-                                            s.send(Cmd::OpenDashboard, cx);
-                                        }
-                                        let failed = s.samples.failed;
-                                        if first && s.v.cfg.sampling {
-                                            s.samples.event(
-                                                "ui",
-                                                s.page as u8,
-                                                SampleEvent::UiReady,
-                                                None,
-                                            );
-                                        } else {
-                                            s.samples.record(
-                                                s.v.cfg.sampling,
-                                                jiff::Timestamp::now().as_second(),
-                                                "ui",
-                                                s.page as u8,
-                                            );
-                                        }
-                                        first = false;
-                                        if failed != s.samples.failed {
-                                            cx.notify()
-                                        }
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
+                        if updating {
+                            cx.spawn(async move |this, cx| {
                                 cx.background_executor()
-                                    .timer(Duration::from_secs(300))
+                                    .timer(Duration::from_millis(500))
                                     .await;
-                            }
-                        })
-                        .detach();
+                                let _ = this.update(cx, |s, cx| {
+                                    crate::updates::install::gate();
+                                    s.busy = false;
+                                    s.note = "更新成功".into();
+                                    s.send(Cmd::OpenDashboard, cx);
+                                });
+                            })
+                            .detach();
+                        }
                         let page = if fresh_power_page(
                             v.power_page,
                             jiff::Timestamp::now().as_millisecond(),
@@ -4074,6 +4090,7 @@ pub fn run() {
                         let mut panel = Panel {
                             loading: false,
                             poll_task: None,
+                            sampling_task: None,
                             save_queue: Default::default(),
                             draft: v.cfg.clone(),
                             reset_plan_fields: [false; 2],
@@ -4112,7 +4129,7 @@ pub fn run() {
                             confirm_shown: false,
                             modal_scope: cx.focus_handle(),
                             return_focus: None,
-                            samples,
+                            samples: Default::default(),
                             opened,
                             download: None,
                             failed_update: None,
@@ -4127,6 +4144,9 @@ pub fn run() {
                             backdrop,
                             compact: false,
                         };
+                        if connected {
+                            panel.sync_sampling(true, cx);
+                        }
                         if let Some(initial) = initial.filter(|_| !updating) {
                             panel.loading = true;
                             cx.spawn(async move |this, cx| {
@@ -4145,14 +4165,7 @@ pub fn run() {
                                         s.initialize_draft(&v, cx);
                                         s.follow_tray(&v);
                                         s.connected = true;
-                                        s.v = v;
-                                        if s.v.cfg.sampling {
-                                            s.samples.start(
-                                                "ui",
-                                                jiff::Timestamp::now().as_second(),
-                                                SampleEvent::UiOpen,
-                                            );
-                                        }
+                                        s.accept_view(v, cx);
                                     }
                                     cx.notify()
                                 });

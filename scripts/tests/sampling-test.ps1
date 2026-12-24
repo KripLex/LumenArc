@@ -1,5 +1,7 @@
 # Test injected worker failures without geolocation, a permission dialog or a clock change.
+param([string]$Binary)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite events
+if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
 function Wait-LocationResult([string]$Expected) {
   $watch=[Diagnostics.Stopwatch]::StartNew()
   do {
@@ -15,6 +17,10 @@ try {
   "Results $d"
   $v=Invoke-LumenArcProbe Get
   if(!$v.sample.threads -or !$v.sample.handles){throw 'Missing thread/handle counters'}
+  # Both targets form one batch. A no-op must not restart the settling timer.
+  $null=Invoke-LumenArcProbe @{Paint=@(2,$false)}
+  $null=Invoke-LumenArcProbe @{Paint=@(2,$true)}
+  $null=Invoke-LumenArcProbe @{Paint=@(2,$true)}
   [IO.File]::WriteAllText("$d/mock-position",'[32.6712,121.4356]')
   $null=Invoke-LumenArcProbe Locate
   $v=Wait-LocationResult '定位成功'
@@ -40,6 +46,31 @@ try {
   if(@($pending|Where-Object event -eq location_begin).Count -ne 5){throw 'Duplicate location not coalesced'}
   if(@($pending|Where-Object event -eq location_timeout).Count -ne 1){throw 'Timeout missing'}
   "PASS worker crash, timeout, coalescing, cancellation, retry"
+  for($i=0;$i -lt 120;$i++){
+    $themes=@(Get-Content "$d/host.jsonl" | ConvertFrom-Json | Where-Object event -like 'theme_*')
+    if($themes.event -contains 'theme_settled'){break}
+    Start-Sleep -Milliseconds 100
+  }
+  if(($themes.event -join ',') -ne 'theme_before,theme_after,theme_before,theme_after,theme_settled' -or
+     ($themes.request -join ',') -ne '1,1,2,2,2' -or
+     $themes[4].at_ms-$themes[3].at_ms -lt 9900){throw 'Incorrect theme sampling or settling'}
+  "PASS theme pairing, no-op and coalesced settling"
+  [IO.File]::WriteAllText("$d/fail-0",'1')
+  $v=Invoke-LumenArcProbe @{Paint=@(0,$false)}
+  if(!$v.errors[0]){throw 'Expected failed write'}
+  $v.cfg.sampling=$false
+  $v=Invoke-LumenArcProbe @{Save=$v.cfg}
+  if($v.cfg.sampling){throw 'Could not disable sampling'}
+  $null=Invoke-LumenArcProbe @{Paint=@(1,$false)}
+  $v.cfg.sampling=$true
+  $v=Invoke-LumenArcProbe @{Save=$v.cfg}
+  if(!$v.cfg.sampling){throw 'Could not resume sampling'}
+  Start-Sleep -Milliseconds 10500
+  $null=Invoke-LumenArcProbe Get
+  $extra=@(Get-Content "$d/host.jsonl" | ConvertFrom-Json | Where-Object event -like 'theme_*' | Select-Object -Skip 5)
+  if(($extra.event -join ',') -ne 'theme_before,theme_failed' -or
+     ($extra.request -join ',') -ne '3,3'){throw 'Invalid failure pair or stale sample after resume'}
+  "PASS failed theme write, disabled sampling and cancellation"
   [IO.File]::WriteAllText("$d/mock-stall",'1')
   $null=Invoke-LumenArcProbe Locate
   Stop-LumenArcHost
@@ -58,5 +89,9 @@ try {
   $hostSummary=$summary|Where-Object Process -eq 'host'
   if($hostSummary.LocationAttempts -ne 6 -or $hostSummary.LocationErrors -ne 2 -or $hostSummary.EndState -ne 'close recorded'){throw 'Bad event summary'}
   if(@($summary|Where-Object Event -like 'location_*').Count -ne 6){throw 'Bad pairs'}
+  $pairs=@($summary|Where-Object Event -like 'theme_*')
+  if($hostSummary.ThemeAttempts -ne 3 -or $hostSummary.ThemeErrors -ne 1 -or $hostSummary.ThemeSettledPairs -ne 1 -or
+     $pairs.Count -ne 4 -or $pairs[2].Before -ne $themes[2].handles -or
+     $pairs[2].Delta -ne ($themes[4].handles-$themes[2].handles)){throw 'Incorrect theme report'}
   "PASS per-request offline analysis"
 }finally{try{Stop-LumenArcHost}finally{Restore-LumenArcTestDirectory}}

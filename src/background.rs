@@ -279,6 +279,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut generation = 0u64;
     let mut job: Option<Job> = None;
     let mut settle = None;
+    let mut theme_sequence = 0u64;
+    let mut theme_settle = None;
     let mut errors: [Option<String>; 2] = [None, None];
     let mut journal = Journal::load();
     let mut observed = [None; 2];
@@ -760,6 +762,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                         refresh = true;
                     }
                     if c.sampling != cfg.sampling {
+                        theme_settle = None;
                         settle = None;
                         log(if c.sampling {
                             "性能采样已开启"
@@ -988,6 +991,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             next = next.min(state.attempt.saturating_add(86400))
         }
         let mut changed = false;
+        let mut theme_request = None;
+        let mut theme_failed = false;
         for i in 0..2 {
             let sc = schedule(&now, cfg.plans[i], cfg.pos(&state));
             events[i] = sc.next;
@@ -1049,7 +1054,14 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                         sc.previous.is_some_and(|n| t.abs_diff(n) < 60),
                     )
                 };
+                // Both targets share one notification and one measurement baseline.
+                if cfg.sampling && theme_request.is_none() {
+                    theme_sequence += 1;
+                    theme_request = Some(theme_sequence);
+                    samples.event("host", 0, Event::ThemeBefore, theme_request);
+                }
                 let failed = paint(i, b).is_err();
+                theme_failed |= failed;
                 journal.push(Change {
                     at: t,
                     target,
@@ -1124,6 +1136,22 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         }
         if changed {
             broadcast()
+        }
+        if let Some(id) = theme_request {
+            // The broadcast is asynchronous. Measure dispatch separately from settling.
+            let event = if theme_failed {
+                Event::ThemeFailed
+            } else {
+                Event::ThemeAfter
+            };
+            samples.event("host", 0, event, Some(id));
+            theme_settle = Some((std::time::Instant::now() + Duration::from_secs(10), id));
+        } else if let Some((due, id)) = theme_settle
+            && !quit
+            && std::time::Instant::now() >= due
+        {
+            samples.event("host", 0, Event::ThemeSettled, Some(id));
+            theme_settle = None;
         }
         // UpdateExit already required an idle worker, including its reports.
         // Keep it alive until persistence has committed the handoff.
@@ -1318,5 +1346,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 .saturating_sub(jiff::Timestamp::now().as_millisecond())
                 .max(1) as u64,
         );
+        if let Some((due, _)) = theme_settle {
+            wait = wait.min(due.saturating_duration_since(std::time::Instant::now()));
+        }
     }
 }
