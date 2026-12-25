@@ -211,14 +211,15 @@ impl Palette {
                 rgba(0x00000000).into()
             }
         } else if active {
-            rgb(if self.is_dark {
-                self.stroke
+            if self.high_contrast {
+                rgb(self.stroke).into()
+            } else if self.is_dark {
+                rgba(0xffffff16).into()
             } else {
-                self.stroke_subtle
-            })
-            .into()
+                rgb(self.stroke_subtle).into()
+            }
         } else {
-            rgb(self.shell).into()
+            rgba(0x00000000).into()
         }
     }
 
@@ -255,6 +256,16 @@ impl Palette {
             rgba(if self.is_dark { 0xffffff0c } else { 0x0f172a0b }).into()
         } else {
             rgba(if self.is_dark { 0xffffff0f } else { 0x0f172a0e }).into()
+        }
+    }
+
+    pub fn track_bg(self) -> Hsla {
+        if self.high_contrast {
+            rgb(self.track).into()
+        } else if self.mica {
+            rgba(if self.is_dark { 0x00000038 } else { 0x0f172a0d }).into()
+        } else {
+            rgb(self.track).into()
         }
     }
 
@@ -390,9 +401,9 @@ impl Palette {
             .py(px(8.))
             .gap(px(3.))
             .rounded(px(7.))
-            .bg(rgb(self.surface_alt))
+            .bg(self.inset_bg())
             .border_1()
-            .border_color(rgb(self.stroke_subtle))
+            .border_color(self.inset_border())
             .child(head)
             .child(
                 div()
@@ -411,7 +422,12 @@ impl Palette {
             .text_size(px(13.))
             .text_color(rgb(self.ink))
             .child(self.hint(label))
-            .child(div().font_weight(FontWeight::MEDIUM).child(value.into()))
+            .child(
+                div()
+                    .font_family("Segoe UI")
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(value.into()),
+            )
     }
 
     pub fn hint(self, text: impl Into<String>) -> Div {
@@ -426,9 +442,9 @@ impl Palette {
             .gap(px(3.))
             .p(px(3.))
             .rounded(px(7.))
-            .bg(rgb(self.track))
+            .bg(self.track_bg())
             .border_1()
-            .border_color(rgb(self.stroke_subtle))
+            .border_color(self.inset_border())
     }
 
     pub fn rule(self) -> Div {
@@ -498,14 +514,16 @@ impl Palette {
             .child(text)
     }
 
-    pub fn progress_bar(self, ratio: f32, fill_rgb: u32) -> Div {
+    pub fn progress_bar_h(self, ratio: f32, fill_rgb: u32, height: f32) -> Div {
         let clamped = ratio.clamp(0., 1.);
         div()
             .w_full()
             .flex_none()
-            .h(px(5.))
+            .h(px(height))
             .rounded_full()
-            .bg(rgb(self.track))
+            .bg(self.track_bg())
+            .border_1()
+            .border_color(self.inset_border())
             .overflow_hidden()
             .child(
                 div()
@@ -558,9 +576,9 @@ impl Palette {
             .px(px(9.))
             .py(px(3.))
             .rounded_full()
-            .bg(rgb(self.surface_alt))
+            .bg(self.inset_bg())
             .border_1()
-            .border_color(rgb(self.stroke_subtle))
+            .border_color(self.inset_border())
             .text_size(px(12.))
             .text_color(rgb(self.muted))
             .child(text.into())
@@ -650,14 +668,52 @@ impl Palette {
             .py(px(9.))
             .gap(px(3.))
             .rounded(px(8.))
-            .bg(rgb(self.surface_alt))
+            .bg(self.inset_bg())
             .border_1()
-            .border_color(rgb(self.stroke_subtle))
+            .border_color(self.inset_border())
             .child(
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(self.muted))
                     .child(label),
+            )
+            .child(
+                div()
+                    .font_family("Segoe UI")
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(self.ink))
+                    .child(value.into()),
+            )
+    }
+
+    pub fn tinted_stat_tile(
+        self,
+        icon: char,
+        tint_rgb: u32,
+        label: &'static str,
+        value: impl Into<String>,
+    ) -> Div {
+        col()
+            .flex_1()
+            .min_w(px(96.))
+            .px(px(12.))
+            .py(px(9.))
+            .gap(px(3.))
+            .rounded(px(8.))
+            .bg(self.inset_bg())
+            .border_1()
+            .border_color(self.inset_border())
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(div().text_color(rgb(tint_rgb)).child(glyph(icon, 12.)))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(rgb(self.muted))
+                            .child(label),
+                    ),
             )
             .child(
                 div()
@@ -741,28 +797,213 @@ pub fn daylight_duration(sc: &Schedule) -> Option<String> {
     })
 }
 
-pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
-    let fraction = |stamp: i64| {
-        let local = now
-            .time_zone()
-            .to_datetime(Timestamp::from_second(stamp).unwrap());
-        (f32::from(local.hour()) * 3600.
-            + f32::from(local.minute()) * 60.
-            + f32::from(local.second()))
-            / 86400.
-    };
-    let rise = sc.today[0].map(fraction);
-    let set = sc.today[1].map(fraction);
-    let now_frac = fraction(now.timestamp().as_second());
+pub(crate) fn day_intervals(
+    rise: Option<f32>,
+    set: Option<f32>,
+    current: Option<bool>,
+) -> Vec<(f32, f32)> {
     // Each interval is clipped to the local day, including one-event polar transitions.
-    let intervals = match (rise, set) {
+    match (rise, set) {
         (Some(a), Some(b)) if a > b => vec![(0., b), (a, 1.)],
         (Some(a), Some(b)) => vec![(a, b)],
         (None, Some(b)) => vec![(0., b)],
         (Some(a), None) => vec![(a, 1.)],
-        _ if sc.current == Some(true) => vec![(0., 1.)],
+        _ if current == Some(true) => vec![(0., 1.)],
         _ => vec![],
+    }
+}
+
+fn stamp_fraction(now: &ZonedDateTime, stamp: i64) -> f32 {
+    let local = now
+        .time_zone()
+        .to_datetime(Timestamp::from_second(stamp).unwrap());
+    (f32::from(local.hour()) * 3600. + f32::from(local.minute()) * 60. + f32::from(local.second()))
+        / 86400.
+}
+
+fn paint_day_segment(
+    window: &mut Window,
+    x0: Pixels,
+    width: Pixels,
+    y: Pixels,
+    h: Pixels,
+    r: Pixels,
+) {
+    if width <= px(0.5) {
+        return;
+    }
+    let rect = Bounds::new(point(x0, y), size(width, h));
+    if width <= px(24.) {
+        window.paint_quad(
+            fill(
+                rect,
+                linear_gradient(
+                    90.,
+                    linear_color_stop(rgb(0xf29938), 0.),
+                    linear_color_stop(rgb(0xffd56f), 1.),
+                ),
+            )
+            .corner_radii(r),
+        );
+        return;
+    }
+    // Paint a dawn -> solar noon -> dusk warm arc using two smoothly joined halves.
+    let half = width * 0.5;
+    window.paint_quad(
+        fill(
+            Bounds::new(point(x0, y), size(half + px(1.), h)),
+            linear_gradient(
+                90.,
+                linear_color_stop(rgb(0xee8f34), 0.),
+                linear_color_stop(rgb(0xffd870), 1.),
+            ),
+        )
+        .corner_radii(Corners {
+            top_left: r,
+            bottom_left: r,
+            top_right: px(0.),
+            bottom_right: px(0.),
+        }),
+    );
+    window.paint_quad(
+        fill(
+            Bounds::new(point(x0 + half, y), size(half, h)),
+            linear_gradient(
+                90.,
+                linear_color_stop(rgb(0xffd870), 0.),
+                linear_color_stop(rgb(0xf0933b), 1.),
+            ),
+        )
+        .corner_radii(Corners {
+            top_left: px(0.),
+            bottom_left: px(0.),
+            top_right: r,
+            bottom_right: r,
+        }),
+    );
+}
+
+/// Compact 24-hour visual schedule strip showing day/night split, transition pips,
+/// and current time indicator (or conflict highlight).
+pub fn schedule_strip(
+    sc: &Schedule,
+    now: &ZonedDateTime,
+    clash: bool,
+    day_label: &'static str,
+    night_label: &'static str,
+    p: Palette,
+) -> Div {
+    let rise = sc.today[0].map(|t| stamp_fraction(now, t));
+    let set = sc.today[1].map(|t| stamp_fraction(now, t));
+    let now_frac = stamp_fraction(now, now.timestamp().as_second());
+    let intervals = if clash {
+        vec![]
+    } else {
+        day_intervals(rise, set, sc.current)
     };
+    let known = !clash && (sc.current.is_some() || rise.is_some() || set.is_some());
+    let bar = canvas(
+        |_, _, _| (),
+        move |b, _, window, _| {
+            let start = b.origin.x + px(4.);
+            let width = (b.size.width - px(8.)).max(px(1.));
+            let track_y = b.origin.y + px(3.);
+            let track_h = px(8.);
+            let r = px(4.);
+            let full = Bounds::new(point(start, track_y), size(width, track_h));
+            if clash {
+                window.paint_quad(fill(full, rgba(p.danger_soft)).corner_radii(r));
+                window.paint_quad(outline(full, rgb(p.danger), BorderStyle::Solid).corner_radii(r));
+                return;
+            }
+            if known {
+                let (night_a, night_b) = if p.is_dark {
+                    (0x323f6b, 0x4e63a8)
+                } else {
+                    (0x415691, 0x627cc0)
+                };
+                window.paint_quad(
+                    fill(
+                        full,
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(rgb(night_a), 0.),
+                            linear_color_stop(rgb(night_b), 1.),
+                        ),
+                    )
+                    .corner_radii(r),
+                );
+                for (a, z) in &intervals {
+                    paint_day_segment(
+                        window,
+                        start + width * *a,
+                        width * (*z - *a),
+                        track_y,
+                        track_h,
+                        r,
+                    );
+                }
+            } else {
+                window.paint_quad(fill(full, rgb(p.track)).corner_radii(r));
+            }
+            window.paint_quad(
+                outline(
+                    full,
+                    rgba(if p.is_dark { 0xffffff1a } else { 0x0f172a12 }),
+                    BorderStyle::Solid,
+                )
+                .corner_radii(r),
+            );
+            // Current time marker pip.
+            let cx = start + width * now_frac;
+            let cy = track_y + track_h * 0.5;
+            for (rad, col_rgb) in [(5.2, p.surface), (3.4, p.accent)] {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(cx - px(rad), cy - px(rad)),
+                            size(px(rad * 2.), px(rad * 2.)),
+                        ),
+                        rgb(col_rgb),
+                    )
+                    .corner_radii(px(rad)),
+                );
+            }
+        },
+    )
+    .w_full()
+    .h(px(14.));
+    let legend = row()
+        .justify_between()
+        .px(px(4.))
+        .text_size(px(11.))
+        .text_color(rgb(p.muted))
+        .child(div().font_family("Segoe UI").child("00:00"))
+        .child(
+            row()
+                .gap(px(12.))
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(p.amber)))
+                        .child(day_label),
+                )
+                .child(
+                    row()
+                        .gap(px(4.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(p.night)))
+                        .child(night_label),
+                ),
+        )
+        .child(div().font_family("Segoe UI").child("24:00"));
+    col().gap(px(2.)).child(bar).child(legend)
+}
+
+pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
+    let rise = sc.today[0].map(|t| stamp_fraction(now, t));
+    let set = sc.today[1].map(|t| stamp_fraction(now, t));
+    let now_frac = stamp_fraction(now, now.timestamp().as_second());
+    let intervals = day_intervals(rise, set, sc.current);
     let known = sc.current.is_some();
     let bar = canvas(
         |_, _, _| (),
@@ -780,9 +1021,9 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
             };
             if known {
                 let (night_a, night_b) = if p.is_dark {
-                    (0x364473, 0x576db5)
+                    (0x2f3c68, 0x5269b0)
                 } else {
-                    (0x415691, 0x627cc0)
+                    (0x3d518c, 0x627cc0)
                 };
                 window.paint_quad(
                     fill(
@@ -799,16 +1040,13 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
                 window.paint_quad(fill(segment(0., 1.), rgb(p.track)).corner_radii(px(6.)));
             }
             for (a, z) in &intervals {
-                window.paint_quad(
-                    fill(
-                        segment(*a, *z),
-                        linear_gradient(
-                            90.,
-                            linear_color_stop(rgb(0xf29938), 0.),
-                            linear_color_stop(rgb(0xffd36e), 1.),
-                        ),
-                    )
-                    .corner_radii(px(6.)),
+                paint_day_segment(
+                    window,
+                    start + width * *a,
+                    width * (*z - *a),
+                    track_y,
+                    track_h,
+                    px(6.),
                 );
             }
             // Subtle inlaid rim around the daylight track.
@@ -821,25 +1059,30 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
                 .corner_radii(px(6.)),
             );
             // Subtle terminator highlights at sunrise / sunset boundaries.
-            for (idx, boundary) in [rise, set].into_iter().enumerate() {
-                let Some(boundary) = boundary else { continue };
-                let bx = start + width * boundary;
-                let glow = if idx == 0 { 0xffe49e55 } else { 0xa4bcff55 };
-                let core = if idx == 0 { 0xfff8dc } else { 0xe8efff };
-                window.paint_quad(
-                    fill(
-                        Bounds::new(point(bx - px(6.), track_y), size(px(12.), px(12.))),
-                        rgba(glow),
-                    )
-                    .corner_radii(px(6.)),
-                );
-                window.paint_quad(
-                    fill(
-                        Bounds::new(point(bx - px(2.5), track_y + px(3.5)), size(px(5.), px(5.))),
-                        rgb(core),
-                    )
-                    .corner_radii(px(2.5)),
-                );
+            if !p.high_contrast {
+                for (idx, boundary) in [rise, set].into_iter().enumerate() {
+                    let Some(boundary) = boundary else { continue };
+                    let bx = start + width * boundary;
+                    let glow = if idx == 0 { 0xffe49e58 } else { 0xa4bcff58 };
+                    let core = if idx == 0 { 0xfff8dc } else { 0xe8efff };
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(bx - px(6.), track_y), size(px(12.), px(12.))),
+                            rgba(glow),
+                        )
+                        .corner_radii(px(6.)),
+                    );
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(bx - px(2.5), track_y + px(3.5)),
+                                size(px(5.), px(5.)),
+                            ),
+                            rgb(core),
+                        )
+                        .corner_radii(px(2.5)),
+                    );
+                }
             }
             // Ruler ticks below the bar.
             for n in 0..=24 {
@@ -865,13 +1108,15 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
                 Bounds::new(point(cx - px(0.75), top + px(21.)), size(px(1.5), px(9.))),
                 rgba(pin),
             ));
-            window.paint_quad(
-                fill(
-                    Bounds::new(point(cx - px(10.5), cy - px(10.5)), size(px(21.), px(21.))),
-                    rgba(halo),
-                )
-                .corner_radii(px(10.5)),
-            );
+            if !p.high_contrast {
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(cx - px(10.5), cy - px(10.5)), size(px(21.), px(21.))),
+                        rgba(halo),
+                    )
+                    .corner_radii(px(10.5)),
+                );
+            }
             for (r, color) in [(7.2, p.surface), (5.2, p.accent), (2.2, p.surface)] {
                 window.paint_quad(
                     fill(
@@ -885,22 +1130,83 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
     )
     .w_full()
     .h(px(32.));
-    let mut hours = row()
-        .px(px(4.))
-        .justify_between()
+    // Position hour labels directly aligned with the 0/6/12/18/24h ruler ticks
+    // (track spans px(10.) .. width - px(10.)).
+    let hours = div()
+        .relative()
+        .w_full()
+        .h(px(16.))
+        .px(px(10.))
         .font_family("Segoe UI")
         .text_size(px(11.5))
-        .text_color(rgb(p.muted));
-    for label in ["00:00", "06:00", "12:00", "18:00", "24:00"] {
-        hours = hours.child(label)
-    }
+        .text_color(rgb(p.muted))
+        .child(
+            div()
+                .relative()
+                .w_full()
+                .h_full()
+                .child(div().absolute().left_0().top_0().child("00:00"))
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(0.25))
+                        .top_0()
+                        .ml(px(-20.))
+                        .w(px(40.))
+                        .whitespace_nowrap()
+                        .flex()
+                        .justify_center()
+                        .child("06:00"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(0.5))
+                        .top_0()
+                        .ml(px(-20.))
+                        .w(px(40.))
+                        .whitespace_nowrap()
+                        .flex()
+                        .justify_center()
+                        .child("12:00"),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(relative(0.75))
+                        .top_0()
+                        .ml(px(-20.))
+                        .w(px(40.))
+                        .whitespace_nowrap()
+                        .flex()
+                        .justify_center()
+                        .child("18:00"),
+                )
+                .child(div().absolute().right_0().top_0().child("24:00")),
+        );
     col().gap(px(2.)).child(bar).child(hours)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Palette, daylight_duration};
+    use super::{Palette, day_intervals, daylight_duration};
     use crate::{core::Schedule, shell::BackdropState};
+
+    #[test]
+    fn day_intervals_cover_normal_wrapped_and_polar_cases() {
+        assert_eq!(
+            day_intervals(Some(0.25), Some(0.75), Some(true)),
+            vec![(0.25, 0.75)]
+        );
+        assert_eq!(
+            day_intervals(Some(0.8), Some(0.2), Some(false)),
+            vec![(0., 0.2), (0.8, 1.)]
+        );
+        assert_eq!(day_intervals(None, Some(0.4), Some(true)), vec![(0., 0.4)]);
+        assert_eq!(day_intervals(Some(0.6), None, Some(false)), vec![(0.6, 1.)]);
+        assert_eq!(day_intervals(None, None, Some(true)), vec![(0., 1.)]);
+        assert_eq!(day_intervals(None, None, Some(false)), vec![]);
+    }
 
     #[test]
     fn daylight_duration_formats_normal_and_wrapped_spans() {

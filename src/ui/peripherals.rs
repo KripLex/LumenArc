@@ -67,7 +67,7 @@ fn reading_row(p: Palette, i: usize, j: usize, r: Reading, external_power: bool)
     };
     let bar = div().w(px(92.));
     let bar = if charging {
-        let fill = p.progress_bar(v as f32 / 100., p.amber);
+        let fill = p.progress_bar_h(v as f32 / 100., p.amber, 6.);
         if p.high_contrast {
             bar.child(fill)
         } else {
@@ -82,17 +82,26 @@ fn reading_row(p: Palette, i: usize, j: usize, r: Reading, external_power: bool)
             )
         }
     } else {
-        bar.child(p.progress_bar(v as f32 / 100., tint))
+        bar.child(p.progress_bar_h(v as f32 / 100., tint, 6.))
     };
+    let batt_icon = if charging { '\u{e945}' } else { '\u{e83f}' };
     let mut left = row().gap(px(10.)).child(head).child(
-        row().gap(px(8.)).child(bar).child(
-            div()
-                .font_family("Segoe UI")
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if v <= 20 { tint } else { p.ink }))
-                .child(format!("{v}%")),
-        ),
+        row()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_color(rgb(if charging { p.amber } else { tint }))
+                    .child(glyph(batt_icon, 13.)),
+            )
+            .child(bar)
+            .child(
+                div()
+                    .font_family("Segoe UI")
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(if v <= 20 { tint } else { p.ink }))
+                    .child(format!("{v}%")),
+            ),
     );
     if let Some((text, bg, fg)) = flag {
         left = left.child(p.badge(bg, fg, text));
@@ -237,8 +246,12 @@ impl Panel {
             let draft = self.peripheral_drafts[draft_index];
             let rule = draft.unwrap_or(d.rule);
             let mode = rule.plan.mode;
-            let offset_error =
-                mode == 2 && !self.peripheral_editors.valid_offsets(&draft_index, cx);
+            let offset_invalid = if mode == 2 {
+                self.peripheral_editors.invalid_offsets(&draft_index, cx)
+            } else {
+                [false, false]
+            };
+            let offset_error = offset_invalid[0] || offset_invalid[1];
             let card_dirty = draft.is_some() || offset_error;
             let state_badge = if !meta.trusted {
                 p.muted_badge("待授权")
@@ -500,7 +513,7 @@ impl Panel {
                     400 + draft_index * 2,
                     (mode == 2 && pos.is_some()).then_some(&sc),
                     time_clash,
-                    offset_error,
+                    offset_invalid,
                     p,
                     self.busy || self.confirm.is_some(),
                     cx.weak_entity(),
@@ -522,17 +535,21 @@ impl Panel {
                         panel.peripheral_drafts[draft_index] = Some(updated);
                     },
                 );
-                for (idx, line) in time_rows.into_iter().enumerate() {
-                    if idx > 0 {
-                        plan_box = plan_box.child(p.rule());
-                    }
+                for line in time_rows {
                     plan_box = plan_box.child(line);
+                }
+                if mode == 1 || pos.is_some() {
+                    plan_box = plan_box.child(schedule_strip(
+                        &sc,
+                        &now,
+                        time_clash || offset_error,
+                        "白天",
+                        "夜间",
+                        p,
+                    ));
                 }
                 plan_box = plan_box.child(p.rule());
                 for j in 0..2 {
-                    if j > 0 {
-                        plan_box = plan_box.child(p.rule());
-                    }
                     let (sym, tint, period) = if j == 0 {
                         ('\u{e706}', p.amber, "白天回报率（Hz）")
                     } else {

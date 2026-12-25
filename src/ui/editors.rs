@@ -94,10 +94,14 @@ impl<K: Ord + Clone + 'static> PlanFields<K> {
     }
 
     pub(super) fn valid_offsets(&self, key: &K, cx: &App) -> bool {
-        (0..2).all(|j| {
+        self.invalid_offsets(key, cx) == [false, false]
+    }
+
+    pub(super) fn invalid_offsets(&self, key: &K, cx: &App) -> [bool; 2] {
+        std::array::from_fn(|j| {
             self.offsets
                 .get(&(key.clone(), j))
-                .is_none_or(|f| offset(&f.read(cx).value()).is_some())
+                .is_some_and(|f| offset(&f.read(cx).value()).is_none())
         })
     }
 
@@ -164,7 +168,7 @@ impl<K: Ord + Clone + 'static> PlanFields<K> {
         popover_base_id: usize,
         solar_preview: Option<&crate::core::Schedule>,
         time_clash: bool,
-        offset_error: bool,
+        offset_invalid: [bool; 2],
         p: Palette,
         busy: bool,
         owner: WeakEntity<Panel>,
@@ -176,6 +180,7 @@ impl<K: Ord + Clone + 'static> PlanFields<K> {
         FW: Fn(&mut Panel, usize, i32) + Clone + 'static,
     {
         let fixed = plan.mode == 1;
+        let any_offset_error = offset_invalid[0] || offset_invalid[1];
         let mut rows = Vec::with_capacity(2);
         for j in 0..2 {
             let (sym, tint) = if j == 0 {
@@ -198,7 +203,7 @@ impl<K: Ord + Clone + 'static> PlanFields<K> {
                         .child(label),
                 );
             if !fixed {
-                let bad = offset_error || solar_preview.is_none_or(|sc| sc.clash);
+                let bad = any_offset_error || solar_preview.is_none_or(|sc| sc.clash);
                 let preview_text = format!(
                     "今日 {}",
                     if bad {
@@ -254,11 +259,21 @@ impl<K: Ord + Clone + 'static> PlanFields<K> {
                 row()
                     .gap(px(8.))
                     .child(
-                        div().flex().w(px(128.)).child(
-                            NumberInput::new(&self.offsets[&(key.clone(), j)])
-                                .disabled(busy)
-                                .accessibility_label(["日出偏移", "日落偏移"][j]),
-                        ),
+                        div()
+                            .flex()
+                            .w(px(128.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if offset_invalid[j] {
+                                Hsla::from(rgb(p.danger))
+                            } else {
+                                rgba(0).into()
+                            })
+                            .child(
+                                NumberInput::new(&self.offsets[&(key.clone(), j)])
+                                    .disabled(busy)
+                                    .accessibility_label(["日出偏移", "日落偏移"][j]),
+                            ),
                     )
                     .child(p.hint("分钟"))
             };
@@ -413,7 +428,10 @@ impl Editors {
         }
     }
     pub(super) fn valid_offsets(&self, i: usize, cx: &App) -> bool {
-        (0..2).all(|j| offset(&self.offsets[2 * i + j].read(cx).value()).is_some())
+        (0..2).all(|j| self.offset_valid(2 * i + j, cx))
+    }
+    pub(super) fn offset_valid(&self, index: usize, cx: &App) -> bool {
+        offset(&self.offsets[index].read(cx).value()).is_some()
     }
 }
 
@@ -673,11 +691,15 @@ pub(super) fn clock_popover(
                 let mut list = div()
                     .id(("clock-col", id * 2 + part))
                     .track_focus(if part == 0 { &hours } else { &minutes })
-                    .w(px(68.))
-                    .h(px(150.))
-                    .rounded(px(6.))
+                    .w(px(76.))
+                    .h(px(154.))
+                    .pl(px(3.))
+                    .pr(px(11.))
+                    .py(px(3.))
+                    .rounded(px(7.))
+                    .bg(p.inset_bg())
                     .border_1()
-                    .border_color(rgba(0))
+                    .border_color(p.inset_border())
                     .focus_visible(move |d| d.border_color(col_focus_ring))
                     .overflow_y_scroll()
                     .track_scroll(scroll)
@@ -791,11 +813,12 @@ pub(super) fn clock_popover(
                 .child(
                     row()
                         .justify_between()
+                        .gap(px(12.))
                         .px(px(4.))
                         .child(
                             div()
                                 .font_family("Segoe UI")
-                                .text_size(px(15.))
+                                .text_size(px(15.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.ink))
                                 .child(format!("{hour:02}:{minute:02}")),
@@ -804,12 +827,20 @@ pub(super) fn clock_popover(
                 )
                 .child(p.rule())
                 .child(lists)
+                .child(
+                    div()
+                        .px(px(4.))
+                        .pt(px(2.))
+                        .text_size(px(11.))
+                        .text_color(rgb(p.muted))
+                        .child("↑↓ 调整 · ←→ 切列 · Enter 确认"),
+                )
                 .focus_trap(("clock-trap", id), &scope)
         })
 }
 
 impl Editors {
-    pub(super) fn offset(&self, index: usize, busy: bool) -> Div {
+    pub(super) fn offset(&self, index: usize, invalid: bool, p: Palette, busy: bool) -> Div {
         let label = [
             "应用日出偏移",
             "应用日落偏移",
@@ -819,6 +850,13 @@ impl Editors {
         div()
             .flex()
             .w(px(130.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if invalid {
+                Hsla::from(rgb(p.danger))
+            } else {
+                rgba(0).into()
+            })
             .when(super::test_layout::enabled(), |d| {
                 d.child(super::test_layout::mark(label))
             })

@@ -144,11 +144,15 @@ impl Panel {
                 .h(px(28.))
                 .px(px(10.)),
         );
+        let mut left_bar = row().gap(px(8.)).child(self.display_tabs(p, cx));
+        if !self.compact && v.monitors.len() > 1 {
+            left_bar = left_bar.child(p.soft_pill(format!("{} 台显示器", v.monitors.len())));
+        }
         body = body.child(
             row()
                 .min_h(px(36.))
                 .justify_between()
-                .child(self.display_tabs(p, cx))
+                .child(left_bar)
                 .child(right_bar),
         );
         if !v.status.is_empty() {
@@ -205,7 +209,12 @@ impl Panel {
             let draft = self.rate_drafts.get(key);
             let r = draft.copied().unwrap_or(m.rule);
             let mode = r.plan.mode;
-            let offset_error = mode == 2 && !self.rate_editors.valid_offsets(key, cx);
+            let offset_invalid = if mode == 2 {
+                self.rate_editors.invalid_offsets(key, cx)
+            } else {
+                [false, false]
+            };
+            let offset_error = offset_invalid[0] || offset_invalid[1];
             let card_dirty = draft.is_some() || offset_error;
             let edit_rule = |rule| Action::RateDraft(key.clone(), Some(rule));
             let state_badge = if !m.reason.is_empty() {
@@ -394,7 +403,7 @@ impl Panel {
                         200 + monitor_idx * 2,
                         (mode == 2 && pos.is_some()).then_some(&sc),
                         time_clash,
-                        offset_error,
+                        offset_invalid,
                         p,
                         self.busy || self.confirm.is_some(),
                         cx.weak_entity(),
@@ -432,11 +441,18 @@ impl Panel {
                             panel.rate_drafts.insert(k_write.clone(), updated);
                         },
                     );
-                    for (idx, line) in rows.into_iter().enumerate() {
-                        if idx > 0 {
-                            plan_box = plan_box.child(p.rule());
-                        }
+                    for line in rows {
                         plan_box = plan_box.child(line);
+                    }
+                    if mode == 1 || pos.is_some() {
+                        plan_box = plan_box.child(schedule_strip(
+                            &sc,
+                            &now,
+                            time_clash || offset_error,
+                            "白天",
+                            "夜间",
+                            p,
+                        ));
                     }
                     if offset_error {
                         plan_box = plan_box.child(
@@ -493,7 +509,6 @@ impl Panel {
                             ),
                     );
                 }
-                let mut rows_added = 0usize;
                 for s in 0..2 {
                     let (supply_icon, supply_tint, supply_soft, supply_name) = if s == 0 {
                         ('\u{e945}', p.accent, p.accent_soft, "插电")
@@ -501,11 +516,17 @@ impl Panel {
                         ('\u{e850}', p.amber, p.amber_soft, "电池")
                     };
                     let is_active_supply = active_ac == Some(s == 0);
+                    let mut supply_block = col()
+                        .gap(px(8.))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .when(is_active_supply, |d| {
+                            d.bg(p.card_bg()).border_1().border_color(rgba(
+                                (supply_tint << 8) | if p.is_dark { 0x45 } else { 0x30 },
+                            ))
+                        });
                     for j in 0..if mode == 3 { 1 } else { 2 } {
-                        if rows_added > 0 && j == 0 {
-                            plan_box = plan_box.child(p.rule());
-                        }
-                        rows_added += 1;
                         let mut left = row()
                             .gap(px(6.))
                             .child(
@@ -553,9 +574,10 @@ impl Panel {
                             right = right.child(p.badge(p.amber_soft, p.amber, "请选择已确认档位"));
                         }
                         right = right.child(choices);
-                        plan_box = plan_box
+                        supply_block = supply_block
                             .child(row().justify_between().gap(px(8.)).child(left).child(right));
                     }
+                    plan_box = plan_box.child(supply_block);
                 }
                 card = card.child(plan_box);
             }

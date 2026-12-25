@@ -238,6 +238,7 @@ pub(super) enum ButtonStyle {
     Danger,
     Segment,
     Toggle,
+    Ghost,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum NavBadge {
@@ -953,6 +954,7 @@ impl Panel {
                 || fresh_power_page(v.power_page, jiff::Timestamp::now().as_millisecond()))
         {
             self.page = Page::section(v.section);
+            self.sync_nav_scroll();
             if self.page == Page::Settings {
                 self.scroll.scroll_to_bottom()
             } else {
@@ -1394,6 +1396,7 @@ impl Panel {
             Action::DisplayTab(tab) => {
                 self.page = Page::Brightness;
                 self.rates_tab = tab;
+                self.sync_nav_scroll();
                 self.scroll.set_offset(point(px(0.), px(0.)));
                 if tab {
                     self.send(Cmd::Display(crate::refresh::Action::Scan), cx)
@@ -1611,6 +1614,7 @@ impl Panel {
                 let refresh = p.monitors()
                     && (self.page.group().is_none() || p == Page::Overview || self.page == p);
                 self.page = p;
+                self.sync_nav_scroll();
                 if p == Page::Peripherals && self.connected {
                     self.send(Cmd::RefreshPeripherals, cx)
                 } else if p == Page::Brightness && self.rates_tab && self.connected {
@@ -1858,12 +1862,14 @@ impl Panel {
                     )),
             )
             .child(
-                row()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .child(detail)
-                    .child(buttons),
+                p.inset_panel().py(px(9.)).child(
+                    row()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .child(detail)
+                        .child(buttons),
+                ),
             )
     }
     fn page_index(&self) -> usize {
@@ -1871,6 +1877,11 @@ impl Panel {
             .iter()
             .position(|p| *p == self.page)
             .unwrap_or(0)
+    }
+    fn sync_nav_scroll(&self) {
+        if let Some(child_idx) = nav_child_index(self.page_index()) {
+            self.nav_scroll.scroll_to_item(child_idx);
+        }
     }
     fn focus_current_nav(&self, w: &mut Window, cx: &mut Context<Self>) {
         self.nav_focus[self.page_index()].focus(w, cx);
@@ -2025,18 +2036,25 @@ impl Panel {
                 r.child(p.kbd_hint("Ctrl+S"))
             });
         div()
-            .flex()
             .flex_none()
-            .items_center()
-            .justify_between()
-            .gap(px(12.))
+            .w_full()
             .px(px(pad))
             .py(px(11.))
             .border_t_1()
             .border_color(border_col)
             .bg(p.card_bg())
-            .child(status_view)
-            .child(buttons.flex_none().flex_nowrap())
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(1020.))
+                    .mx_auto()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(status_view)
+                    .child(buttons.flex_none().flex_nowrap()),
+            )
     }
     fn nav_btn(
         &self,
@@ -2268,6 +2286,14 @@ impl Panel {
     ) -> Stateful<Div> {
         self.btn_styled(text, a, ButtonStyle::Toggle, on, false, cx)
     }
+    pub(super) fn ghost_btn(
+        &self,
+        text: &'static str,
+        a: Action,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.btn_styled(text, a, ButtonStyle::Ghost, false, false, cx)
+    }
     pub(super) fn btn_styled(
         &self,
         text: impl Into<SharedString>,
@@ -2289,19 +2315,23 @@ impl Panel {
         // GPUI accepts exactly one hover refinement per element.
         let hover: Hsla = if blocked {
             match style {
-                ButtonStyle::Toggle => rgba(0x00000000).into(),
+                ButtonStyle::Toggle | ButtonStyle::Ghost => rgba(0x00000000).into(),
                 ButtonStyle::Primary if !disabled => rgb(p.accent).into(),
                 ButtonStyle::Primary => rgb(p.surface_alt).into(),
-                ButtonStyle::Segment if !selected => rgb(p.track).into(),
+                ButtonStyle::Segment if !selected => p.track_bg(),
                 _ => rgb(p.control).into(),
             }
         } else if disabled_primary {
             rgb(p.surface_alt).into()
         } else if disabled {
-            rgb(p.control).into()
+            if style == ButtonStyle::Ghost {
+                rgba(0x00000000).into()
+            } else {
+                rgb(p.control).into()
+            }
         } else {
             match style {
-                ButtonStyle::Toggle => p.inset_bg(),
+                ButtonStyle::Toggle | ButtonStyle::Ghost => p.inset_bg(),
                 ButtonStyle::Segment if selected => rgb(p.control).into(),
                 ButtonStyle::Primary => rgb(p.pressed).into(),
                 ButtonStyle::Danger => rgba(p.danger_soft).into(),
@@ -2315,12 +2345,16 @@ impl Panel {
         } else if disabled_primary {
             rgb(p.surface_alt).into()
         } else if disabled {
-            rgb(p.control).into()
+            if style == ButtonStyle::Ghost {
+                rgba(0x00000000).into()
+            } else {
+                rgb(p.control).into()
+            }
         } else {
             match style {
                 ButtonStyle::Primary => rgb(p.pressed_deep).into(),
                 ButtonStyle::Danger => rgba(p.danger_active).into(),
-                ButtonStyle::Toggle => rgb(p.hover).into(),
+                ButtonStyle::Toggle | ButtonStyle::Ghost => rgb(p.hover).into(),
                 ButtonStyle::Standard | ButtonStyle::Warning | ButtonStyle::Segment => {
                     rgb(p.control_active).into()
                 }
@@ -2389,19 +2423,33 @@ impl Panel {
         } else {
             match style {
                 ButtonStyle::Segment => {
-                    let bg = if selected { p.control } else { p.track };
+                    let bg: Hsla = if selected {
+                        rgb(p.control).into()
+                    } else {
+                        rgba(0x00000000).into()
+                    };
                     control = control
                         .h(px(28.))
                         .px(px(if self.compact { 9. } else { 13. }))
                         .rounded(px(5.))
-                        .bg(rgb(bg))
-                        .border_color(rgb(if selected { p.stroke } else { bg }))
+                        .bg(bg)
+                        .border_color(if selected {
+                            Hsla::from(rgb(p.stroke))
+                        } else {
+                            rgba(0x00000000).into()
+                        })
                         .when(selected, |d| {
                             d.text_color(rgb(p.accent))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .shadow(p.control_shadow())
                         })
                         .when(!selected, |d| d.text_color(rgb(p.muted)));
+                }
+                ButtonStyle::Ghost => {
+                    control = control
+                        .bg(rgba(0x00000000))
+                        .border_color(rgba(0x00000000))
+                        .text_color(rgb(p.muted));
                 }
                 ButtonStyle::Primary if disabled => {
                     control = control
@@ -2835,26 +2883,47 @@ impl Render for Panel {
             v.state.paused,
         );
         if let Some((action, tip)) = status_action {
-            let hover_bg = match tone {
-                StatusTone::Ok => rgba(p.success_soft),
-                StatusTone::Warn => rgba(p.amber_soft),
-                StatusTone::Error => rgba(p.danger_soft),
+            let (hover_bg, fg) = match tone {
+                StatusTone::Ok => (rgba(p.success_soft), p.success),
+                StatusTone::Warn => (rgba(p.amber_soft), p.amber),
+                StatusTone::Error => (rgba(p.danger_soft), p.danger),
             };
+            let blocked = self.busy || v.verifying_save();
+            let focus_ring = rgb(if p.high_contrast { p.ink } else { fg });
+            let key_action = action.clone();
             header_status = header_status.child(
                 status_pill
                     .id("header-status-pill")
                     .when(test_layout::enabled(), |d| {
                         d.child(test_layout::mark("status"))
                     })
-                    .cursor_pointer()
-                    .hover(move |d| d.bg(hover_bg).opacity(0.9))
+                    .when(!blocked, |d| {
+                        d.focusable()
+                            .tab_stop(self.confirm.is_none())
+                            .cursor_pointer()
+                            .hover(move |d| d.bg(hover_bg).opacity(0.9))
+                            .focus_visible(move |d| d.border_color(focus_ring))
+                    })
+                    .when(blocked, |d| d.opacity(0.6).cursor_default())
                     .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
-                    .on_click(cx.listener(move |s, _, w, cx| s.act(action.clone(), w, cx))),
+                    .child(div().text_color(rgb(fg)).child(glyph('\u{e76c}', 10.)))
+                    .when(!blocked, |d| {
+                        d.on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                s.act(key_action.clone(), w, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |s, _, w, cx| s.act(action.clone(), w, cx)))
+                    }),
             );
         } else {
             header_status = header_status.child(status_pill);
         }
         let mut body = col()
+            .w_full()
+            .max_w(px(1020.))
+            .mx_auto()
             .px(px(pad))
             .pt(px(20.))
             .pb(px(20.))
@@ -2989,7 +3058,12 @@ impl Render for Panel {
                     let border_col: Hsla = if upcoming {
                         rgba((tint << 8) | if p.is_dark { 0x62 } else { 0x4a }).into()
                     } else {
-                        rgb(p.stroke_subtle).into()
+                        p.inset_border()
+                    };
+                    let tile_bg: Hsla = if upcoming && !p.high_contrast {
+                        rgba((tint << 8) | if p.is_dark { 0x16 } else { 0x0e }).into()
+                    } else {
+                        p.inset_bg()
                     };
                     times = times.child(
                         row()
@@ -2998,7 +3072,7 @@ impl Render for Panel {
                             .py(px(8.))
                             .gap(px(9.))
                             .rounded(px(8.))
-                            .bg(p.inset_bg())
+                            .bg(tile_bg)
                             .border_1()
                             .border_color(border_col)
                             .child(p.icon_badge(code, bg, tint))
@@ -3043,6 +3117,12 @@ impl Render for Panel {
                 header = header.child(
                     row()
                         .gap(px(10.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(p.inset_bg())
+                        .border_1()
+                        .border_color(p.inset_border())
                         .child(p.hint("设置位置后显示今日日出和日落"))
                         .child(self.btn("设置位置", Action::Page(Page::Location), cx)),
                 )
@@ -3076,7 +3156,8 @@ impl Render for Panel {
                                     .px(px(10.))
                                     .text_size(px(12.5))
                                     .when(all_light, |b| {
-                                        b.border_color(rgb(p.amber))
+                                        b.bg(rgba(p.amber_soft))
+                                            .border_color(rgb(p.amber))
                                             .text_color(rgb(p.amber))
                                             .font_weight(FontWeight::SEMIBOLD)
                                     }),
@@ -3087,7 +3168,8 @@ impl Render for Panel {
                                     .px(px(10.))
                                     .text_size(px(12.5))
                                     .when(all_dark, |b| {
-                                        b.border_color(rgb(p.night))
+                                        b.bg(rgba(p.night_soft))
+                                            .border_color(rgb(p.night))
                                             .text_color(rgb(p.night))
                                             .font_weight(FontWeight::SEMIBOLD)
                                     }),
@@ -3181,7 +3263,7 @@ impl Render for Panel {
                         } else {
                             ('\u{e708}', p.night)
                         };
-                        let left = row()
+                        let mut left = row()
                             .gap(px(8.))
                             .child(div().text_color(rgb(tint)).child(glyph(sym, 15.)))
                             .child(
@@ -3210,14 +3292,24 @@ impl Render for Panel {
                             } else {
                                 p.badge(p.night_soft, p.night, preview)
                             };
+                            left = left.child(preview_badge);
                             row()
                                 .gap(px(8.))
-                                .child(preview_badge)
-                                .child(self.editors().offset(index, form_disabled))
-                                .child(p.hint("分"))
+                                .child(self.editors().offset(
+                                    index,
+                                    !self.editors().offset_valid(index, cx),
+                                    p,
+                                    form_disabled,
+                                ))
+                                .child(p.hint("分钟"))
                         };
                         panel_box =
                             panel_box.child(row().justify_between().child(left).child(controls));
+                    }
+                    if plan.mode == 1 || pos.is_some() {
+                        panel_box = panel_box
+                            .child(p.rule())
+                            .child(schedule_strip(&sc, &now, invalid, "浅色", "深色", p));
                     }
                     if plan.mode == 2 && pos.is_none() {
                         panel_box = panel_box.child(p.rule()).child(
@@ -3250,7 +3342,12 @@ impl Render for Panel {
                             actual == Some(false),
                             cx,
                         ));
-                    let mut controls = row().gap(px(8.)).child(picker);
+                    let mut controls = row()
+                        .gap(px(8.))
+                        .when(!self.compact, |r| {
+                            r.child(p.hint("当前").text_size(px(12.)))
+                        })
+                        .child(picker);
                     if held.is_some() {
                         controls =
                             controls.child(self.btn("恢复此项", Action::Send(Cmd::Restore(i)), cx))
@@ -3307,12 +3404,24 @@ impl Render for Panel {
                     .gap(px(10.))
                     .child(p.stat_tile("纬度", format!("{}°", x[0])))
                     .child(p.stat_tile("经度", format!("{}°", x[1])))
-                    .child(p.stat_tile("今日日出", time(current_solar.today[0], false)))
-                    .child(p.stat_tile("今日日落", time(current_solar.today[1], false)));
+                    .child(p.tinted_stat_tile(
+                        '\u{e706}',
+                        p.amber,
+                        "今日日出",
+                        time(current_solar.today[0], false),
+                    ))
+                    .child(p.tinted_stat_tile(
+                        '\u{e708}',
+                        p.night,
+                        "今日日落",
+                        time(current_solar.today[1], false),
+                    ));
                 if !self.compact
                     && let Some(span) = daylight_duration(&current_solar)
                 {
-                    tiles = tiles.child(p.stat_tile(
+                    tiles = tiles.child(p.tinted_stat_tile(
+                        '\u{e823}',
+                        p.accent,
                         "白昼时长",
                         span.strip_prefix("昼长 ").unwrap_or(&span).to_owned(),
                     ));
@@ -3323,9 +3432,9 @@ impl Render for Panel {
                     .px(px(12.))
                     .py(px(10.))
                     .rounded(px(7.))
-                    .bg(rgb(p.surface_alt))
+                    .bg(p.inset_bg())
                     .border_1()
-                    .border_color(rgb(p.stroke_subtle))
+                    .border_color(p.inset_border())
                     .child(p.hint("暂无位置 · 请使用 Windows 定位或在下方手动输入坐标"))
             };
             let status_meta = if let Some((_, at)) = v.state.cache {
@@ -3373,6 +3482,9 @@ impl Render for Panel {
             let mut left_actions = row().gap(px(8.)).child(apply);
             if coords_dirty {
                 left_actions = left_actions.child(self.btn("还原", Action::ResetCoords, cx));
+                if values.is_ok() && !self.compact {
+                    left_actions = left_actions.child(p.kbd_hint("Ctrl+S"));
+                }
             }
             let mut actions = row().justify_between().child(left_actions);
             if (coords_dirty || pos.is_none())
@@ -3546,51 +3658,31 @@ impl Render for Panel {
                     ),
                 )
                 .child(self.btn("GitHub 仓库", Action::OpenLink(crate::updates::REPO), cx));
+            let shortcut_item = |keys: &'static str, desc: &'static str| {
+                row()
+                    .min_w(px(172.))
+                    .gap(px(7.))
+                    .child(p.kbd_hint(keys))
+                    .child(p.hint(desc).text_size(px(12.5)))
+            };
             let shortcuts = row()
                 .flex_wrap()
-                .gap(px(12.))
+                .gap_x(px(16.))
+                .gap_y(px(8.))
                 .px(px(12.))
-                .py(px(9.))
+                .py(px(10.))
                 .rounded(px(8.))
                 .bg(p.inset_bg())
                 .border_1()
                 .border_color(p.inset_border())
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(p.kbd_hint("Ctrl+1–9"))
-                        .child(p.hint("切页")),
-                )
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(p.kbd_hint("Ctrl+S"))
-                        .child(p.hint("保存")),
-                )
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(p.kbd_hint("Ctrl+Z"))
-                        .child(p.hint("撤销")),
-                )
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(p.kbd_hint("F5"))
-                        .child(p.hint("刷新读数")),
-                )
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(p.kbd_hint("Alt+←/→"))
-                        .child(p.hint("亮度 / 刷新率")),
-                )
-                .child(
-                    row()
-                        .gap(px(5.))
-                        .child(p.kbd_hint("Esc"))
-                        .child(p.hint("取消 / 关闭")),
-                );
+                .child(shortcut_item("Ctrl+1–9", "按侧栏切页"))
+                .child(shortcut_item("Ctrl+Tab", "循环切页"))
+                .child(shortcut_item("Ctrl+S", "保存当前页"))
+                .child(shortcut_item("Ctrl+Z", "撤销草稿"))
+                .child(shortcut_item("F5", "刷新读数"))
+                .child(shortcut_item("Alt+1–3", "切换设备页"))
+                .child(shortcut_item("Alt+←/→", "亮度 / 刷新率"))
+                .child(shortcut_item("Esc", "取消 / 关闭"));
             let mut about_card = p
                 .card()
                 .gap(px(11.))
@@ -3682,35 +3774,55 @@ impl Render for Panel {
         }
         if let Some(download) = &self.download {
             content = content.child(
-                col()
+                div()
                     .flex_none()
-                    .px(px(20.))
+                    .w_full()
+                    .px(px(pad))
                     .py(px(12.))
-                    .gap(px(8.))
                     .border_t_1()
                     .border_color(rgb(p.stroke))
+                    .bg(p.card_bg())
                     .child(
-                        div()
-                            .text_size(px(14.))
-                            .text_color(rgb(p.accent))
-                            .child(download.text.clone()),
-                    )
-                    .when_some(download.fraction, |row, fraction| {
-                        row.child(
-                            div()
-                                .w_full()
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(rgb(p.stroke))
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .w(relative(fraction))
-                                        .bg(rgb(p.accent)),
-                                ),
-                        )
-                    }),
+                        col()
+                            .w_full()
+                            .max_w(px(1020.))
+                            .mx_auto()
+                            .gap(px(8.))
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        row()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.accent))
+                                                    .child(glyph('\u{e896}', 15.)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(13.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.ink))
+                                                    .child(download.text.clone()),
+                                            ),
+                                    )
+                                    .when_some(download.fraction, |r, fraction| {
+                                        r.child(
+                                            p.badge(
+                                                p.accent_soft,
+                                                p.accent,
+                                                format!("{:.0}%", (fraction.clamp(0., 1.) * 100.)),
+                                            )
+                                            .font_family("Segoe UI"),
+                                        )
+                                    }),
+                            )
+                            .when_some(download.fraction, |col_el, fraction| {
+                                col_el.child(p.progress_bar_h(fraction, p.accent, 6.))
+                            }),
+                    ),
             );
         } else if !has_sticky_footer && !message.is_empty() {
             let (icon, tone_color, emphasize) = if is_error_message(message) {
@@ -3744,13 +3856,10 @@ impl Render for Panel {
             };
             content = content.child(
                 div()
-                    .flex()
                     .flex_none()
-                    .items_center()
-                    .justify_between()
+                    .w_full()
                     .px(px(pad))
                     .py(px(9.))
-                    .gap(px(8.))
                     .border_t_1()
                     .border_color(if emphasize {
                         rgba((tone_color << 8) | if p.is_dark { 0x45 } else { 0x32 }).into()
@@ -3760,33 +3869,43 @@ impl Render for Panel {
                     .bg(toast_bg)
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(1020.))
+                            .mx_auto()
                             .flex()
-                            .flex_1()
-                            .min_w_0()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .flex_none()
-                                    .text_color(rgb(tone_color))
-                                    .child(glyph(icon, 14.)),
+                                    .flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_color(rgb(tone_color))
+                                            .child(glyph(icon, 14.)),
+                                    )
+                                    .child(p.hint(message.to_owned()).flex_1().min_w_0().when(
+                                        emphasize,
+                                        |d| {
+                                            d.text_color(rgb(tone_color))
+                                                .font_weight(FontWeight::MEDIUM)
+                                        },
+                                    )),
                             )
-                            .child(p.hint(message.to_owned()).flex_1().min_w_0().when(
-                                emphasize,
-                                |d| {
-                                    d.text_color(rgb(tone_color))
-                                        .font_weight(FontWeight::MEDIUM)
-                                },
-                            )),
-                    )
-                    .when(dismissible, |r| {
-                        r.child(
-                            self.btn("", Action::DismissNote, cx)
-                                .h(px(26.))
-                                .px(px(6.))
-                                .tooltip(|w, cx| Tooltip::new("关闭提示").build(w, cx)),
-                        )
-                    }),
+                            .when(dismissible, |r| {
+                                r.child(
+                                    self.ghost_btn("", Action::DismissNote, cx)
+                                        .h(px(26.))
+                                        .px(px(6.))
+                                        .tooltip(|w, cx| Tooltip::new("关闭提示").build(w, cx)),
+                                )
+                            }),
+                    ),
             );
         }
         if self.page == Page::Colors {

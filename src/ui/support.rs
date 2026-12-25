@@ -63,23 +63,55 @@ pub(super) fn initial_bounds(cx: &App) -> (Bounds<Pixels>, Size<Pixels>, Option<
     }
 }
 
+fn format_unsaved_scope(pages: &[&'static str]) -> String {
+    match pages {
+        [] => String::new(),
+        [only] => format!("「{only}」有未保存草稿，"),
+        [a, b] => format!("「{a}」「{b}」有未保存草稿，"),
+        [a, b, rest @ ..] => format!("「{a}」「{b}」等 {} 项有未保存草稿，", rest.len() + 2),
+    }
+}
+
 impl Panel {
-    pub(super) fn dirty(&self, cx: &App) -> bool {
-        self.refresh_dirty(cx)
-            || self.peripherals_dirty(cx)
-            || (0..3).any(|g| self.power_dirty(g, cx))
-            || self.draft.plans != self.v.cfg.plans
-            || self
-                .coords
-                .as_ref()
-                .is_some_and(|coords| coords.dirty(self.v.cfg.manual, cx))
+    pub(super) fn dirty_pages(&self, cx: &App) -> Vec<&'static str> {
+        let mut names = Vec::new();
+        let plans_dirty = self.draft.plans != self.v.cfg.plans
             || self.editors.as_ref().is_some_and(|editor| {
                 self.draft
                     .plans
                     .iter()
                     .enumerate()
                     .any(|(i, p)| p.mode == 2 && !editor.valid_offsets(i, cx))
-            })
+            });
+        if plans_dirty {
+            names.push("颜色模式");
+        }
+        if self.power_dirty(0, cx) {
+            names.push("屏幕亮度");
+        }
+        if self.refresh_dirty(cx) {
+            names.push("屏幕刷新率");
+        }
+        if self.power_dirty(1, cx) {
+            names.push("待机设置");
+        }
+        if self.power_dirty(2, cx) {
+            names.push("电源模式");
+        }
+        if self.peripherals_dirty(cx) {
+            names.push("外接设备");
+        }
+        if self
+            .coords
+            .as_ref()
+            .is_some_and(|coords| coords.dirty(self.v.cfg.manual, cx))
+        {
+            names.push("位置");
+        }
+        names
+    }
+    pub(super) fn dirty(&self, cx: &App) -> bool {
+        !self.dirty_pages(cx).is_empty()
     }
     pub(super) fn allow_close(&mut self, quit: bool, cx: &mut Context<Self>) -> bool {
         if self.busy || self.v.verifying_save() {
@@ -129,29 +161,34 @@ impl Panel {
                 ),
                 "恢复并停用",
             ),
-            Confirm::Close => (
-                '\u{e7ba}',
-                p.amber_soft,
-                p.amber,
-                "有未保存的更改",
-                if self.pending.is_some() {
-                    "关闭窗口会丢弃草稿。已发送的操作仍可能生效，请在重连后核对。"
-                } else if !self.connected {
-                    "后台连接中断。关闭窗口会丢弃未保存的草稿。"
-                } else {
-                    "关闭窗口会丢弃未保存的草稿。后台将继续执行已保存的计划。"
-                }
-                .to_owned(),
-                "放弃并关闭",
-            ),
-            Confirm::Exit => (
-                '\u{e7e8}',
-                p.danger_soft,
-                p.danger,
-                "退出晨昏线？",
-                "未保存的更改将丢失，后台计划也将停止。".to_owned(),
-                "放弃并退出",
-            ),
+            Confirm::Close => {
+                let scope = format_unsaved_scope(&self.dirty_pages(cx));
+                (
+                    '\u{e7ba}',
+                    p.amber_soft,
+                    p.amber,
+                    "有未保存的更改",
+                    if self.pending.is_some() {
+                        format!("{scope}关闭将丢弃草稿。已发送的操作仍可能生效，请重连核对。")
+                    } else if !self.connected {
+                        format!("{scope}后台连接中断，关闭将丢弃未保存的草稿。")
+                    } else {
+                        format!("{scope}关闭将丢弃草稿，后台仍执行已保存计划。")
+                    },
+                    "放弃并关闭",
+                )
+            }
+            Confirm::Exit => {
+                let scope = format_unsaved_scope(&self.dirty_pages(cx));
+                (
+                    '\u{e7e8}',
+                    p.danger_soft,
+                    p.danger,
+                    "退出晨昏线？",
+                    format!("{scope}退出后草稿将丢失，后台计划也将停止。"),
+                    "放弃并退出",
+                )
+            }
             Confirm::Clear => (
                 '\u{e74d}',
                 p.danger_soft,
@@ -361,13 +398,17 @@ impl Panel {
                 cx,
             ))
             .child(self.btn("导出诊断", Action::Transfer(Transfer::Report), cx));
-        let health_pill = |label: &'static str, ok: bool| {
+        let health_pill = |id: usize,
+                           label: &'static str,
+                           ok: bool,
+                           dest: Option<Action>,
+                           cx: &mut Context<Self>| {
             let (bg, fg) = if ok {
                 (p.success_soft, p.success)
             } else {
                 (p.amber_soft, p.amber)
             };
-            row()
+            let pill = row()
                 .flex_none()
                 .gap(px(6.))
                 .px(px(9.))
@@ -381,41 +422,81 @@ impl Panel {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(fg))
                         .child(label),
-                )
+                );
+            if let Some(action) = dest.filter(|_| !ok) {
+                let blocked = self.busy || self.v.verifying_save();
+                let focus_ring = rgb(if p.high_contrast { p.ink } else { fg });
+                let key_action = action.clone();
+                pill.id(("diag-health", id))
+                    .border_1()
+                    .border_color(rgba((fg << 8) | if p.is_dark { 0x42 } else { 0x30 }))
+                    .when(!blocked, |d| {
+                        d.focusable()
+                            .tab_stop(self.confirm.is_none())
+                            .cursor_pointer()
+                            .hover(move |d| d.opacity(0.88))
+                            .focus_visible(move |d| d.border_color(focus_ring))
+                    })
+                    .when(blocked, |d| d.opacity(0.6).cursor_default())
+                    .tooltip(|w, cx| Tooltip::new("点击前往对应页面检查").build(w, cx))
+                    .child(div().text_color(rgb(fg)).child(glyph('\u{e76c}', 9.5)))
+                    .when(!blocked, |d| {
+                        d.on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
+                            if matches!(e.keystroke.key.as_str(), "enter" | "space") {
+                                cx.stop_propagation();
+                                s.act(key_action.clone(), w, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |s, _, w, cx| s.act(action.clone(), w, cx)))
+                    })
+                    .into_any_element()
+            } else {
+                pill.into_any_element()
+            }
         };
         let mut health_row = row()
             .gap(px(8.))
             .child(health_pill(
+                0,
                 if v.watching {
                     "颜色监听正常"
                 } else {
                     "颜色监听重连中"
                 },
                 v.watching,
+                Some(Action::Page(Page::Colors)),
+                cx,
             ))
             .child(health_pill(
+                1,
                 if v.tray {
                     "托盘正常"
                 } else {
                     "托盘不可用"
                 },
                 v.tray,
+                None,
+                cx,
             ));
         if v.cfg.power.enabled.contains(&true) {
-            let power_ok = !v.power.pending.contains(&true)
-                && !v
-                    .power
+            let faulting_group = v.power.pending.iter().position(|&p| p).or_else(|| {
+                v.power
                     .faults
                     .iter()
                     .zip(v.cfg.power.enabled)
-                    .any(|(&fault, enabled)| fault && enabled);
+                    .position(|(&fault, enabled)| fault && enabled)
+            });
+            let power_ok = faulting_group.is_none();
             health_row = health_row.child(health_pill(
+                2,
                 if power_ok {
                     "显示与电源正常"
                 } else {
                     "显示与电源需检查"
                 },
                 power_ok,
+                faulting_group.map(power_destination),
+                cx,
             ));
         }
         if v.display
@@ -426,23 +507,29 @@ impl Panel {
             let refresh_ok =
                 !v.display.storage_error && v.display.monitors.iter().all(|m| m.fault.is_empty());
             health_row = health_row.child(health_pill(
+                3,
                 if refresh_ok {
                     "刷新率正常"
                 } else {
                     "刷新率需检查"
                 },
                 refresh_ok,
+                Some(Action::DisplayTab(true)),
+                cx,
             ));
         }
         if v.peripherals.iter().any(|d| d.armed || d.failed) {
             let periph_ok = v.peripherals.iter().all(|d| !d.failed);
             health_row = health_row.child(health_pill(
+                4,
                 if periph_ok {
                     "外接设备正常"
                 } else {
                     "外接设备需检查"
                 },
                 periph_ok,
+                Some(Action::Page(Page::Peripherals)),
+                cx,
             ));
         }
         if v.storage_error || v.activity_error {
@@ -616,7 +703,7 @@ impl Panel {
                                     .py(px(9.))
                                     .gap(px(3.))
                                     .rounded(px(8.))
-                                    .bg(rgb(p.surface_alt))
+                                    .bg(p.inset_bg())
                                     .border_1()
                                     .border_color(rgba(
                                         (p.accent << 8) | if p.is_dark { 0x3b } else { 0x26 },
@@ -728,12 +815,28 @@ impl Panel {
 }
 #[cfg(test)]
 mod tests {
-    use super::{fit, px, size};
+    use super::{fit, format_unsaved_scope, px, size};
     #[test]
     fn smaller_work_areas_reduce_initial_size_and_minimum() {
         let (s, min) = fit(size(px(650.), px(445.)));
         assert!(s.width < px(650.) && s.height < px(445.));
         assert!(min.width <= s.width && min.height <= s.height);
         assert_eq!(fit(size(px(1920.), px(1080.))).0, size(px(920.), px(640.)));
+    }
+    #[test]
+    fn unsaved_scope_summarizes_dirty_pages_concisely() {
+        assert_eq!(format_unsaved_scope(&[]), "");
+        assert_eq!(
+            format_unsaved_scope(&["颜色模式"]),
+            "「颜色模式」有未保存草稿，"
+        );
+        assert_eq!(
+            format_unsaved_scope(&["颜色模式", "屏幕亮度"]),
+            "「颜色模式」「屏幕亮度」有未保存草稿，"
+        );
+        assert_eq!(
+            format_unsaved_scope(&["颜色模式", "屏幕亮度", "待机设置"]),
+            "「颜色模式」「屏幕亮度」等 3 项有未保存草稿，"
+        );
     }
 }

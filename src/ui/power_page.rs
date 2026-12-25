@@ -465,16 +465,23 @@ impl Panel {
                 notes.push(time(stamp, false));
             }
             if !notes.is_empty() {
-                let tint = match state {
-                    "需检查" => p.danger,
-                    "计划待检查" | "手动保持" | "已暂停" => p.amber,
-                    _ => p.muted,
+                let (dot_color, tint) = match state {
+                    "需检查" => (Some(p.danger), p.danger),
+                    "计划待检查" | "手动保持" | "已暂停" => (Some(p.amber), p.amber),
+                    "自动" => (Some(p.success), p.muted),
+                    _ => (None, p.muted),
                 };
-                title = title.child(
+                let mut note_row = row().gap(px(4.5));
+                if let Some(dot) = dot_color {
+                    note_row =
+                        note_row.child(div().flex_none().size(px(5.)).rounded_full().bg(rgb(dot)));
+                }
+                note_row = note_row.child(
                     p.hint(notes.join(" · "))
                         .text_color(rgb(tint))
                         .text_size(px(11.5)),
                 );
+                title = title.child(note_row);
             }
             let label = row()
                 .flex_nowrap()
@@ -483,6 +490,7 @@ impl Panel {
                 .w(px(if self.compact { 112. } else { 135. }))
                 .child(div().text_color(rgb(p.accent)).child(glyph(icon, 15.)))
                 .child(title);
+            let focus_ring = rgb(if p.high_contrast { p.ink } else { p.accent });
             div()
                 .id(("overview-item", page as usize))
                 .when(test_layout::enabled(), |d| {
@@ -493,15 +501,15 @@ impl Panel {
                 .gap(px(10.))
                 .min_h(px(44.))
                 .py(px(8.))
-                .px(px(5.))
-                .rounded(px(6.))
+                .px(px(8.))
+                .rounded(px(7.))
                 .border_1()
                 .border_color(rgba(0))
                 .cursor_pointer()
-                .hover(move |d| d.bg(rgb(p.hover)))
+                .hover(move |d| d.bg(p.inset_bg()))
                 .focusable()
                 .tab_stop(self.confirm.is_none())
-                .focus_visible(move |d| d.border_color(rgb(p.accent)))
+                .focus_visible(move |d| d.border_color(focus_ring))
                 .on_click(cx.listener(move |s, _, w, cx| s.act(Action::Page(page), w, cx)))
                 .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                     if matches!(e.keystroke.key.as_str(), "enter" | "space") {
@@ -878,7 +886,7 @@ impl Panel {
                             )
                             .child(
                                 row()
-                                    .gap(px(6.))
+                                    .gap(px(8.))
                                     .child(
                                         div()
                                             .font_weight(FontWeight::MEDIUM)
@@ -886,29 +894,38 @@ impl Panel {
                                             .child(label),
                                     )
                                     .child(
-                                        div()
-                                            .font_family("Segoe UI")
-                                            .text_size(px(13.))
-                                            .text_color(rgb(p.muted))
-                                            .child(before),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgb(p.muted))
-                                            .child("→"),
-                                    )
-                                    .child(
-                                        div()
-                                            .font_family("Segoe UI")
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(if entry.failed {
-                                                p.danger
-                                            } else {
-                                                p.ink
-                                            }))
-                                            .child(after),
+                                        row()
+                                            .flex_nowrap()
+                                            .gap(px(5.))
+                                            .px(px(7.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(p.inset_bg())
+                                            .child(
+                                                div()
+                                                    .font_family("Segoe UI")
+                                                    .text_size(px(12.5))
+                                                    .text_color(rgb(p.muted))
+                                                    .child(before),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(p.muted))
+                                                    .child("→"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("Segoe UI")
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(if entry.failed {
+                                                        p.danger
+                                                    } else {
+                                                        p.ink
+                                                    }))
+                                                    .child(after),
+                                            ),
                                     ),
                             ),
                     )
@@ -1002,14 +1019,19 @@ impl Panel {
             .gap(px(8.))
             .child(p.heading_tinted(sec_icon, plan_title, sec_bg, sec_fg));
         if self.power_dirty(g, cx) {
-            plan_head_left = plan_head_left.child(p.badge(p.amber_soft, p.amber, "未保存"));
+            plan_head_left = plan_head_left.child(p.dot_badge(p.amber_soft, p.amber, "未保存"));
         } else if !d.enabled[g] {
             plan_head_left = plan_head_left.child(p.soft_pill("未启用"));
         } else if self.v.state.paused {
-            plan_head_left = plan_head_left.child(p.soft_pill("已暂停"));
+            plan_head_left = plan_head_left.child(p.dot_badge(p.amber_soft, p.amber, "已暂停"));
         } else if status.next[g].is_some() {
-            plan_head_left =
-                plan_head_left.child(p.soft_pill(format!("下次 {}", time(status.next[g], true))));
+            plan_head_left = plan_head_left.child(p.dot_badge(
+                p.success_soft,
+                p.success,
+                format!("下次 {}", time(status.next[g], true)),
+            ));
+        } else {
+            plan_head_left = plan_head_left.child(p.dot_badge(p.success_soft, p.success, "已启用"));
         }
         let mut card =
             p.card()
@@ -1090,15 +1112,26 @@ impl Panel {
                     )
                     .child(picker)
             } else {
+                let field_invalid = offset(&e.offsets[&(g, j)].read(cx).value()).is_none();
                 let mut item = row()
                     .gap(px(6.))
                     .child(label)
                     .child(
-                        div().flex().w(px(128.)).child(
-                            NumberInput::new(&e.offsets[&(g, j)])
-                                .disabled(busy)
-                                .accessibility_label(["日出偏移", "日落偏移"][j]),
-                        ),
+                        div()
+                            .flex()
+                            .w(px(128.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if field_invalid {
+                                Hsla::from(rgb(p.danger))
+                            } else {
+                                rgba(0).into()
+                            })
+                            .child(
+                                NumberInput::new(&e.offsets[&(g, j)])
+                                    .disabled(busy)
+                                    .accessibility_label(["日出偏移", "日落偏移"][j]),
+                            ),
                     )
                     .child(p.hint("分钟"));
                 if let Some(sc) = &solar_preview {
@@ -1128,7 +1161,7 @@ impl Panel {
             schedule_box = schedule_box.child(
                 row()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(12.))
                     .child(
                         row()
                             .gap(px(10.))
@@ -1158,6 +1191,17 @@ impl Panel {
                         .child(mode_switch),
                 )
                 .child(timing);
+        }
+        let now = ZonedDateTime::now();
+        let strip_sc = if plan.mode == 1 {
+            Some(schedule(&now, plan, None))
+        } else {
+            solar_preview.clone()
+        };
+        if let Some(ref sc) = strip_sc {
+            let strip_clash = invalid || offset_error || sc.clash;
+            schedule_box =
+                schedule_box.child(schedule_strip(sc, &now, strip_clash, "白天", "夜间", p));
         }
         if invalid {
             schedule_box =
@@ -1449,9 +1493,9 @@ impl Panel {
                             .px(px(12.))
                             .py(px(8.))
                             .rounded(px(7.))
-                            .bg(rgb(p.surface_alt))
+                            .bg(p.inset_bg())
                             .border_1()
-                            .border_color(rgb(p.stroke_subtle))
+                            .border_color(p.inset_border())
                             .child(
                                 div()
                                     .font_weight(FontWeight::MEDIUM)
@@ -1478,12 +1522,71 @@ impl Panel {
             }
         } else if g == 1 {
             let mut rows = p.inset_panel().gap(px(8.));
+            if !self.compact {
+                rows = rows
+                    .child(
+                        row()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .w(px(96.))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.muted))
+                                    .child("待机项目"),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(14.))
+                                    .child(
+                                        row()
+                                            .flex_nowrap()
+                                            .w(px(184.))
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.amber))
+                                                    .child(glyph('\u{e706}', 13.)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.muted))
+                                                    .child("白天"),
+                                            ),
+                                    )
+                                    .child(
+                                        row()
+                                            .flex_nowrap()
+                                            .w(px(184.))
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_color(rgb(p.night))
+                                                    .child(glyph('\u{e708}', 13.)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.muted))
+                                                    .child("夜间"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(p.rule());
+            }
             for (i, name) in TIMEOUTS.iter().enumerate() {
                 if i > 0 {
                     rows = rows.child(p.rule());
                 }
                 let unavailable = status.unavailable[e.source[g]][i];
-                let mut fields = row().flex_wrap().gap(px(12.));
+                let mut fields = row()
+                    .flex_wrap()
+                    .gap(px(if self.compact { 12. } else { 14. }));
                 for j in 0..2 {
                     let day = ["白天", "夜间"][j];
                     let (sym, tint) = if j == 0 {
@@ -1494,46 +1597,53 @@ impl Panel {
                     let val = d.seconds[i][base + j];
                     let bad_duration = !unavailable
                         && duration(&e.duration[&(i, base + j)].read(cx).value()).is_none();
-                    let unit = if unavailable {
-                        "不可用"
-                    } else if bad_duration {
-                        "无效"
-                    } else if val == 0 {
-                        if i == 2 { "自适应" } else { "永不" }
-                    } else {
-                        "分钟"
-                    };
+                    let unit = format_duration_unit(val, i == 2, unavailable, bad_duration);
                     let is_short =
                         !unavailable && !bad_duration && crate::safety::short_timeout(val);
-                    fields = fields.child(
-                        row()
-                            .gap(px(5.))
-                            .child(div().text_color(rgb(tint)).child(glyph(sym, 13.5)))
-                            .child(p.hint(day))
-                            .child(
-                                div().flex().w(px(116.)).child(
+                    let cell = row()
+                        .flex_nowrap()
+                        .when(!self.compact, |r| r.w(px(184.)))
+                        .gap(px(6.))
+                        .when(self.compact, |r| {
+                            r.child(div().text_color(rgb(tint)).child(glyph(sym, 13.5)))
+                                .child(p.hint(day))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .w(px(116.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if bad_duration {
+                                    Hsla::from(rgb(p.danger))
+                                } else {
+                                    rgba(0).into()
+                                })
+                                .child(
                                     NumberInput::new(&e.duration[&(i, base + j)])
                                         .accessibility_label(format!("{name} {day}分钟"))
                                         .disabled(busy || unavailable),
                                 ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(36.))
-                                    .text_size(px(11.5))
-                                    .when(is_short, |d| d.font_weight(FontWeight::MEDIUM))
-                                    .text_color(rgb(if unavailable || bad_duration {
-                                        p.danger
-                                    } else if is_short {
-                                        p.amber
-                                    } else if val == 0 {
-                                        p.accent
-                                    } else {
-                                        p.muted
-                                    }))
-                                    .child(unit),
-                            ),
-                    );
+                        )
+                        .child(
+                            div()
+                                .w(px(60.))
+                                .whitespace_nowrap()
+                                .font_family("Segoe UI")
+                                .text_size(px(11.5))
+                                .when(is_short, |d| d.font_weight(FontWeight::MEDIUM))
+                                .text_color(rgb(if unavailable || bad_duration {
+                                    p.danger
+                                } else if is_short {
+                                    p.amber
+                                } else if val == 0 {
+                                    p.accent
+                                } else {
+                                    p.muted
+                                }))
+                                .child(unit),
+                        );
+                    fields = fields.child(cell);
                 }
                 if self.compact {
                     rows = rows.child(
@@ -1675,14 +1785,12 @@ impl Panel {
             live = live.child(p.inset_panel().child(p.hint("正在读取设备与系统设置…")))
         } else if can_step_screens {
             let mut alerts = Vec::new();
-            let mut offline_tiles = row().flex_wrap().gap(px(8.));
-            let mut has_offline = false;
+            let mut offline_names = Vec::new();
             for line in &status.status[g] {
                 if !is_reading_tile(line) {
                     alerts.push(line.as_str());
-                } else if line.ends_with(" · 离线") {
-                    offline_tiles = offline_tiles.child(render_status_item(line, p, self.compact));
-                    has_offline = true;
+                } else if let Some(name) = line.strip_suffix(" · 离线") {
+                    offline_names.push(name);
                 }
             }
             let mut screen_list = col().gap(px(8.));
@@ -1755,12 +1863,11 @@ impl Panel {
                                     )
                                 }),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w(px(48.))
-                                .child(p.progress_bar(level as f32 / 100., bar_color)),
-                        )
+                        .child(div().flex_1().min_w(px(48.)).child(p.progress_bar_h(
+                            level as f32 / 100.,
+                            bar_color,
+                            7.,
+                        )))
                         .child(
                             row()
                                 .flex_none()
@@ -1844,8 +1951,10 @@ impl Panel {
                 screen_list = screen_list.child(screen_item);
             }
             live = live.child(screen_list);
-            if has_offline {
-                live = live.child(offline_tiles);
+            if !offline_names.is_empty() {
+                live = live
+                    .child(p.rule())
+                    .child(render_offline_strip(&offline_names, p));
             }
             for line in alerts {
                 live = live.child(render_status_item(line, p, false));
@@ -1942,10 +2051,15 @@ impl Panel {
         } else {
             let mut summary = row().flex_wrap().gap(px(10.));
             let mut has_tiles = false;
+            let mut offline_names = Vec::new();
             let mut alerts = Vec::new();
             for line in &status.status[g] {
                 if is_reading_tile(line) {
-                    if let Some((supply_label, rest)) = line.split_once(" · ")
+                    if g == 0
+                        && let Some(name) = line.strip_suffix(" · 离线")
+                    {
+                        offline_names.push(name);
+                    } else if let Some((supply_label, rest)) = line.split_once(" · ")
                         && matches!(supply_label, "插电" | "电池")
                     {
                         let is_ac = supply_label == "插电";
@@ -2032,6 +2146,12 @@ impl Panel {
             if has_tiles {
                 live = live.child(summary);
             }
+            if !offline_names.is_empty() {
+                if has_tiles {
+                    live = live.child(p.rule());
+                }
+                live = live.child(render_offline_strip(&offline_names, p));
+            }
             for line in alerts {
                 live = live.child(render_status_item(line, p, false));
             }
@@ -2051,11 +2171,23 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         if self.v.verifying_removal.is_some() {
-            return row()
+            return div()
                 .flex_none()
+                .w_full()
                 .px(px(pad))
-                .py(px(18.))
-                .child(p.hint("正在核对屏幕，保存完成前无法撤销或重复提交"));
+                .py(px(15.))
+                .border_t_1()
+                .border_color(rgb(p.stroke))
+                .bg(p.card_bg())
+                .child(
+                    row()
+                        .w_full()
+                        .max_w(px(1020.))
+                        .mx_auto()
+                        .gap(px(8.))
+                        .child(div().size(px(7.)).rounded_full().bg(rgb(p.accent)))
+                        .child(p.hint("正在核对屏幕，保存完成前无法撤销或重复提交")),
+                );
         }
         let invalid_tab = solar_clash
             || !self.energy.valid(
@@ -2237,10 +2369,24 @@ fn screen_line(
 ) -> Div {
     let mut values = row().gap_x(px(14.)).gap_y(px(3.));
     if let Some(level) = level {
-        values = values.child(
+        let pct = level.strip_suffix('%').and_then(|s| s.parse::<u32>().ok());
+        let mut bright_item = row().flex_nowrap().gap(px(6.)).child(
             p.readout("亮度", level)
                 .when(held, |d| d.text_color(rgb(p.amber))),
         );
+        if !compact && let Some(pct) = pct {
+            let fill = if held || pct <= crate::safety::LOW {
+                p.amber
+            } else {
+                p.accent
+            };
+            bright_item = bright_item.child(div().w(px(32.)).child(p.progress_bar_h(
+                pct as f32 / 100.,
+                fill,
+                4.,
+            )));
+        }
+        values = values.child(bright_item);
         if held {
             values = values.child(p.hint("手动保持").text_color(rgb(p.amber)));
         }
@@ -2273,6 +2419,53 @@ fn screen_line(
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx)),
         )
         .child(values)
+}
+
+const MAX_INLINE_OFFLINE: usize = 4;
+
+fn format_duration_unit(secs: u32, is_hibernate: bool, unavailable: bool, bad: bool) -> String {
+    if unavailable {
+        "不可用".into()
+    } else if bad {
+        "无效".into()
+    } else if secs == 0 {
+        if is_hibernate {
+            "自适应".into()
+        } else {
+            "永不".into()
+        }
+    } else {
+        let mins = secs / 60;
+        if mins >= 60 {
+            if mins.is_multiple_of(60) {
+                format!("分 ({}h)", mins / 60)
+            } else {
+                format!("分 ({}h{}m)", mins / 60, mins % 60)
+            }
+        } else {
+            "分钟".into()
+        }
+    }
+}
+
+fn offline_summary_label(total: usize) -> Option<String> {
+    (total > MAX_INLINE_OFFLINE).then(|| format!("等共 {total} 台已断开（可在下方管理）"))
+}
+
+fn render_offline_strip(names: &[&str], p: Palette) -> Div {
+    let mut strip = row().flex_wrap().gap(px(6.)).child(
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(p.muted))
+            .child("离线屏幕"),
+    );
+    for name in names.iter().take(MAX_INLINE_OFFLINE) {
+        strip = strip.child(p.muted_badge((*name).to_owned()).px(px(8.)).py(px(2.)));
+    }
+    if let Some(summary) = offline_summary_label(names.len()) {
+        strip = strip.child(p.soft_pill(summary));
+    }
+    strip
 }
 
 fn section_theme(g: usize, p: Palette) -> (char, u32, u32) {
@@ -2319,7 +2512,7 @@ fn render_status_item(line: &str, p: Palette, compact: bool) -> Div {
                 (head, tail, None)
             }
         } else if tail == "离线" {
-            (head, "离线", Some(("离线", p.night_soft, p.muted)))
+            (head, "离线", None)
         } else {
             (head, tail, None)
         };
@@ -2496,5 +2689,38 @@ mod tests {
         assert!(!super::supplies_differ(&r, 2, &avail, &[]));
         r.modes[2] = Mode::Performance;
         assert!(super::supplies_differ(&r, 2, &avail, &[]));
+    }
+
+    #[test]
+    fn standby_duration_units_and_offline_strip_summary_format_cleanly() {
+        assert_eq!(super::format_duration_unit(0, false, false, false), "永不");
+        assert_eq!(super::format_duration_unit(0, true, false, false), "自适应");
+        assert_eq!(
+            super::format_duration_unit(600, false, false, false),
+            "分钟"
+        );
+        assert_eq!(
+            super::format_duration_unit(3600, false, false, false),
+            "分 (1h)"
+        );
+        assert_eq!(
+            super::format_duration_unit(5400, false, false, false),
+            "分 (1h30m)"
+        );
+        assert_eq!(
+            super::format_duration_unit(7200, false, false, false),
+            "分 (2h)"
+        );
+        assert_eq!(
+            super::format_duration_unit(600, false, true, false),
+            "不可用"
+        );
+        assert_eq!(super::format_duration_unit(600, false, false, true), "无效");
+        assert_eq!(super::offline_summary_label(0), None);
+        assert_eq!(super::offline_summary_label(4), None);
+        assert_eq!(
+            super::offline_summary_label(64).as_deref(),
+            Some("等共 64 台已断开（可在下方管理）")
+        );
     }
 }

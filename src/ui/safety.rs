@@ -196,7 +196,10 @@ impl Panel {
                 pills = pills.child(p.muted_badge("暂无已验证档位"));
             } else {
                 for &v in &m.verified {
-                    pills = pills.child(p.muted_badge(hz(v)).font_family("Segoe UI"));
+                    pills = pills.child(
+                        p.badge(p.success_soft, p.success, hz(v))
+                            .font_family("Segoe UI"),
+                    );
                 }
             }
             let mut line = row().justify_between().gap(px(8.)).child(pills);

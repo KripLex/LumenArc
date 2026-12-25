@@ -243,10 +243,21 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
     DeleteObject(bg.cast());
 
     let pad = st.px(22);
+    let remaining = st.remaining();
+    let secs = remaining.as_millis().div_ceil(1000) as u64;
+    let urgent = secs <= 5;
+    let badge_w = st.px(52);
+    let badge_h = st.px(24);
+    let badge_rect = RECT {
+        left: w - pad - badge_w,
+        top: st.px(21),
+        right: w - pad,
+        bottom: st.px(21) + badge_h,
+    };
     let title_rect = RECT {
         left: pad,
         top: st.px(18),
-        right: w - pad,
+        right: badge_rect.left - st.px(10),
         bottom: st.px(48),
     };
     draw_text(
@@ -255,7 +266,23 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         title_rect,
         st.font_title,
         p.ink,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    fill_round_rect(
+        mem_dc,
+        badge_rect,
+        badge_h,
+        p.surface_alt,
+        if urgent { p.amber } else { p.stroke },
+        1,
+    );
+    draw_text(
+        mem_dc,
+        &format!("{secs} 秒"),
+        badge_rect,
+        st.font_btn,
+        if urgent { p.amber } else { p.accent },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
 
     let card_rect = RECT {
@@ -272,18 +299,51 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
         p.stroke_subtle,
         1,
     );
+    let mid_x = (card_rect.left + card_rect.right) / 2;
+    let arrow_half = st.px(22);
+    let from_rect = RECT {
+        left: card_rect.left + st.px(12),
+        top: card_rect.top,
+        right: mid_x - arrow_half,
+        bottom: card_rect.bottom,
+    };
+    let arrow_rect = RECT {
+        left: mid_x - arrow_half,
+        top: card_rect.top,
+        right: mid_x + arrow_half,
+        bottom: card_rect.bottom,
+    };
+    let to_rect = RECT {
+        left: mid_x + arrow_half,
+        top: card_rect.top,
+        right: card_rect.right - st.px(12),
+        bottom: card_rect.bottom,
+    };
     draw_text(
         mem_dc,
-        &format!("{}   →   {}", st.from, st.to),
-        card_rect,
+        &st.from,
+        from_rect,
         st.font_value,
-        p.ink,
+        p.muted,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    draw_text(
+        mem_dc,
+        "→",
+        arrow_rect,
+        st.font_value,
+        p.muted,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
+    draw_text(
+        mem_dc,
+        &st.to,
+        to_rect,
+        st.font_value,
+        if urgent { p.amber } else { p.accent },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
 
-    let remaining = st.remaining();
-    let secs = remaining.as_millis().div_ceil(1000) as u64;
-    let urgent = secs <= 5;
     let hint_rect = RECT {
         left: pad,
         top: st.px(120),
@@ -309,7 +369,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
     fill_round_rect(mem_dc, bar_rect, bar_h, p.track, p.track, 1);
     let ratio = remaining_ratio(remaining, st.total);
     let fill_w = (((bar_rect.right - bar_rect.left) as f32) * ratio).round() as i32;
-    if fill_w > bar_h / 2 {
+    if fill_w >= 2 {
         let fill_rect = RECT {
             left: bar_rect.left,
             top: bar_rect.top,
@@ -317,7 +377,14 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
             bottom: bar_rect.bottom,
         };
         let fill_color = if urgent { p.amber } else { p.accent };
-        fill_round_rect(mem_dc, fill_rect, bar_h, fill_color, fill_color, 1);
+        fill_round_rect(
+            mem_dc,
+            fill_rect,
+            bar_h.min(fill_w),
+            fill_color,
+            fill_color,
+            1,
+        );
     }
 
     let rule_y = st.px(174);
