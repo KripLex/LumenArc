@@ -44,6 +44,8 @@ pub enum Event {
     ThemeAfter,
     ThemeFailed,
     ThemeSettled,
+    #[serde(rename = "theme_settled_60s")]
+    ThemeSettled60s,
     LocationBegin,
     LocationOk,
     LocationDenied,
@@ -170,6 +172,41 @@ fn append(role: &str, data: &Sample) -> anyhow::Result<()> {
     let _guard = APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     append_locked(role, data)
 }
+// The worker and the window destructor may race to record the first event.
+// Keep the slot locked until the append completes so close cannot overtake it.
+#[derive(Default)]
+pub struct UiCapture {
+    pub active: std::sync::atomic::AtomicBool,
+    pending: std::sync::Mutex<Option<(u8, Event)>>,
+}
+
+impl UiCapture {
+    pub fn new(page: u8, event: Event) -> Self {
+        Self {
+            active: true.into(),
+            pending: std::sync::Mutex::new(Some((page, event))),
+        }
+    }
+
+    fn take_initial<T>(&self, write: impl FnOnce(u8, Event) -> T) -> Option<T> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let (page, event) = pending.take()?;
+        self.active
+            .load(std::sync::atomic::Ordering::Acquire)
+            .then(|| write(page, event))
+    }
+
+    pub fn initial(&self) -> Option<Sample> {
+        self.take_initial(|page, event| capture_if_active("ui", page, event, &self.active))
+            .flatten()
+    }
+
+    pub fn cancel(&self) {
+        self.active
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub fn capture_if_active(
     role: &str,
     page: u8,
@@ -318,6 +355,39 @@ pub fn export(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ui_first_sample_runs_once_even_if_close_wins() {
+        let capture = UiCapture::new(0, Event::UiOpen);
+        assert_eq!(capture.take_initial(|_, e| e), Some(Event::UiOpen));
+        assert_eq!(capture.take_initial(|_, e| e), None);
+        let disabled = UiCapture::new(0, Event::UiOpen);
+        disabled.cancel();
+        assert_eq!(disabled.take_initial(|_, e| e), None);
+    }
+
+    #[test]
+    fn ui_close_waits_for_in_flight_first_sample() {
+        let capture = UiCapture::new(0, Event::UiOpen);
+        let events = std::sync::Mutex::new(Vec::new());
+        let (started, ready) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                capture.take_initial(|_, event| {
+                    started.send(()).unwrap();
+                    assert!(capture.pending.try_lock().is_err());
+                    events.lock().unwrap().push(event);
+                });
+            });
+            ready.recv().unwrap();
+            assert!(capture.take_initial(|_, _| unreachable!()).is_none());
+            events.lock().unwrap().push(Event::UiClose);
+        });
+        assert_eq!(
+            events.into_inner().unwrap(),
+            [Event::UiOpen, Event::UiClose]
+        );
+    }
+
     #[test]
     fn report_preserves_both_sampling_errors_and_legacy_summary() {
         for host in [false, true] {

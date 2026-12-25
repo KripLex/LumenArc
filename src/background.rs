@@ -62,36 +62,106 @@ fn log_export_handles_missing_rotated_and_oversized_files() {
     fs::remove_dir(folder).unwrap();
 }
 
+#[test]
+fn locked_log_rotation_preserves_recent_complete_lines() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let folder = std::env::temp_dir().join(format!(
+        "lumenarc-rotation-{}-{}",
+        std::process::id(),
+        Timestamp::now().as_nanosecond()
+    ));
+    fs::create_dir(&folder).unwrap();
+    let current = folder.join(CURRENT_LOG);
+    let previous = folder.join(PREVIOUS_LOG);
+    let lock = |p: &std::path::Path| {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(p)
+            .unwrap()
+    };
+    fs::write(&previous, b"previous\n").unwrap();
+    let old = "近期记录\n".repeat((LOG_LIMIT * 2 / 13) as usize);
+    fs::write(&current, &old).unwrap();
+    let previous_guard = lock(&previous);
+    let current_guard = lock(&current);
+    let line = b"new log message\n";
+    assert!(append_log(&folder, line).is_err());
+    assert_eq!(fs::read(&current).unwrap(), old.as_bytes());
+    drop(current_guard);
+    append_log(&folder, line).unwrap();
+    let data = fs::read_to_string(&current).unwrap();
+    let retained = data.strip_suffix("new log message\n").unwrap();
+    assert!(retained.len() > LOG_LIMIT as usize - 14);
+    assert!(retained.lines().all(|s| s == "近期记录"));
+    assert!(runtime_logs(&folder).unwrap().starts_with(b"previous\n"));
+    drop(previous_guard);
+    fs::remove_file(previous).unwrap();
+    fs::remove_file(current).unwrap();
+    fs::remove_dir(folder).unwrap();
+}
+
 pub fn log(m: &str) {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let p = dir().join(CURRENT_LOG);
-    if let Ok(meta) = p.metadata()
-        && meta.len() > LOG_LIMIT
-        && fs::rename(&p, dir().join(PREVIOUS_LOG)).is_err()
-        && meta.len() >= LOG_LIMIT * 2 - 4096
-    {
-        // If `previous.log` is transiently locked, avoid growing past the
-        // `runtime_logs` export cap by truncating the active log.
-        let _ = fs::OpenOptions::new().write(true).truncate(true).open(&p);
-    }
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
-        let line = format!(
-            "{} [{} pid={}] {m}\n",
-            ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.f %:z"),
-            env!("CARGO_PKG_VERSION"),
-            std::process::id()
-        );
-        let _ = f.write_all(line.as_bytes());
+    let line = format!(
+        "{} [{} pid={}] {m}\n",
+        ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.f %:z"),
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
+    // The host and UI share the log. Serialize the entire read/replace/append
+    // operation across processes, including the fallback when rotation fails.
+    for _ in 0..20 {
+        if let Some(_writer) = crate::instance_lock("RuntimeLog") {
+            let _ = append_log(&dir(), line.as_bytes());
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+fn append_log(folder: &std::path::Path, line: &[u8]) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    ensure!(line.len() as u64 <= LOG_LIMIT);
+    let path = folder.join(CURRENT_LOG);
+    if let Ok(meta) = path.metadata()
+        && meta.len() > LOG_LIMIT
+        && fs::rename(&path, folder.join(PREVIOUS_LOG)).is_err()
+        && meta.len().saturating_add(line.len() as u64) > LOG_LIMIT * 2
+    {
+        // Read one extra byte to distinguish a complete first line from a suffix.
+        let mut file = fs::File::open(&path)?;
+        file.seek(SeekFrom::End(-(LOG_LIMIT as i64) - 1))?;
+        let mut tail = Vec::new();
+        file.take(LOG_LIMIT + 1).read_to_end(&mut tail)?;
+        let start = tail
+            .iter()
+            .position(|&b| b == b'\n')
+            .filter(|&i| i + 1 < tail.len())
+            .ok_or_else(|| anyhow::anyhow!("no complete log line"))?;
+        tail.extend_from_slice(line);
+        // If the replacement is blocked, leave the current log untouched.
+        return save_path(&path, &tail[start + 1..]);
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?
+        .write_all(line)?;
+    Ok(())
+}
+
 pub(crate) fn save(n: &str, b: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     if n == "state.json" {
         ensure!(b.len() <= 65536);
     }
-    let p = dir().join(n);
+    save_path(&dir().join(n), b)
+}
+
+fn save_path(p: &std::path::Path, b: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
     let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -102,7 +172,7 @@ pub(crate) fn save(n: &str, b: &[u8]) -> Result<()> {
         f.write_all(b)?;
         f.sync_all()?;
         drop(f);
-        let mut renamed = fs::rename(&tmp, &p);
+        let mut renamed = fs::rename(&tmp, p);
         for _ in 0..5 {
             let Err(err) = &renamed else {
                 break;
@@ -113,7 +183,7 @@ pub(crate) fn save(n: &str, b: &[u8]) -> Result<()> {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
-            renamed = fs::rename(&tmp, &p);
+            renamed = fs::rename(&tmp, p);
         }
         renamed?;
         Ok(())
@@ -313,6 +383,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut job: Option<Job> = None;
     let mut settle = None;
     let mut theme_sequence = 0u64;
+    // Both deadlines are relative to dispatch, not to the previous sample.
     let mut theme_settle = None;
     let mut errors: [Option<String>; 2] = [None, None];
     let mut journal = Journal::load();
@@ -472,7 +543,6 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         } else {
             cmd
         };
-        let force_quit = matches!(cmd, Cmd::ForceQuit);
         let cmd = if matches!(cmd, Cmd::Quit) && rate_save.is_some() {
             msg = crate::ipc::RATE_SAVE_BUSY.into();
             Cmd::Get
@@ -482,7 +552,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         } else {
             cmd
         };
-        let quit = force_quit || matches!(cmd, Cmd::Quit);
+        let quit = matches!(cmd, Cmd::Quit | Cmd::ForceQuit);
         let invalidate = !matches!(
             cmd,
             Cmd::Get
@@ -846,7 +916,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 adapters.engine.cancel_automatic();
                 state.paused = true;
             }
-            Cmd::Quit => {
+            Cmd::Quit | Cmd::ForceQuit => {
                 adapters.engine.cancel_automatic();
                 display.cancel_automatic();
             }
@@ -1192,13 +1262,19 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 Event::ThemeAfter
             };
             samples.event("host", 0, event, Some(id));
-            theme_settle = Some((std::time::Instant::now() + Duration::from_secs(10), id));
-        } else if let Some((due, id)) = theme_settle
+            theme_settle = Some((std::time::Instant::now(), id, Event::ThemeSettled));
+        } else if let Some((start, id, stage)) = theme_settle
             && !quit
-            && std::time::Instant::now() >= due
         {
-            samples.event("host", 0, Event::ThemeSettled, Some(id));
-            theme_settle = None;
+            let elapsed = start.elapsed();
+            if elapsed >= Duration::from_secs(60) {
+                // After a long sleep do not invent an earlier 10-second observation.
+                samples.event("host", 0, Event::ThemeSettled60s, Some(id));
+                theme_settle = None;
+            } else if stage == Event::ThemeSettled && elapsed >= Duration::from_secs(10) {
+                samples.event("host", 0, stage, Some(id));
+                theme_settle = Some((start, id, Event::ThemeSettled60s));
+            }
         }
         // UpdateExit already required an idle worker, including its reports.
         // Keep it alive until persistence has committed the handoff.
@@ -1396,8 +1472,9 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 .saturating_sub(jiff::Timestamp::now().as_millisecond())
                 .max(1) as u64,
         );
-        if let Some((due, _)) = theme_settle {
-            wait = wait.min(due.saturating_duration_since(std::time::Instant::now()));
+        if let Some((start, _, stage)) = theme_settle {
+            let seconds = if stage == Event::ThemeSettled { 10 } else { 60 };
+            wait = wait.min(Duration::from_secs(seconds).saturating_sub(start.elapsed()));
         }
     }
 }

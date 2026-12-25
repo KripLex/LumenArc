@@ -62,6 +62,7 @@ foreach($kind in 'host','ui'){
     $threadCounts=@($data|ForEach-Object {if($null -ne $_.resources.threads){$_.resources.threads}})
     $settled=@($pairs|Where-Object Event -eq 'location_settled')
     $themeSettled=@($pairs|Where-Object Event -eq 'theme_settled')
+    $theme60=@($pairs|Where-Object Event -eq 'theme_settled_60s')
     $status=if($last.event -in 'ui_close','host_exit'){'close recorded'}elseif(!$last.event -or $last.event -eq 'legacy'){'legacy'}else{'no closing sample'}
     [pscustomobject]@{
       Process=$kind;PID=$first.pid;Version=($first.version -join '.')
@@ -78,6 +79,8 @@ foreach($kind in 'host','ui'){
       ThemeErrors=@($data|Where-Object event -eq 'theme_failed').Count
       ThemeSettledPairs=$themeSettled.Count
       LastThemeSettledDelta=if($themeSettled.Count){$themeSettled[-1].Delta}
+      ThemeSettled60sPairs=$theme60.Count
+      LastThemeSettled60sDelta=if($theme60.Count){$theme60[-1].Delta}
       LocationAttempts=@($data|Where-Object event -eq 'location_begin').Count
       LocationErrors=@($data|Where-Object {$_.event -in 'location_denied','location_error','location_failed','location_timeout'}).Count
       SettledPairs=$settled.Count

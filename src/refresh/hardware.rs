@@ -316,6 +316,15 @@ mod tests {
         actual[0].rate = 60000;
         actual[0].color = Some((0, 10, true));
         assert!(!can_revert(&actual, &expected));
+        actual.clone_from(&expected);
+        actual[0].scaling = 2;
+        assert!(!can_revert(&actual, &expected));
+        actual.clone_from(&expected);
+        actual[0].format = 1;
+        assert!(!can_revert(&actual, &expected));
+        actual.clone_from(&expected);
+        actual[0].position = (800, 0);
+        assert!(!can_revert(&actual, &expected));
         assert!(!can_revert(&[], &expected));
     }
     #[test]
@@ -442,37 +451,10 @@ impl Config {
     }
 }
 
-fn same_topology(a: &[Layout], b: &[Layout], target_key: &str) -> bool {
-    a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| {
-            if y.key == target_key {
-                x.key == y.key
-                    && x.position == y.position
-                    && x.source == y.source
-                    && x.target == y.target
-            } else {
-                x == y
-            }
-        })
-}
-
+// An unexpected mode may belong to another application, even during link retraining.
+// Only replay the old snapshot while every observed field matches our candidate.
 fn can_revert(actual: &[Layout], expected: &[Layout]) -> bool {
     actual == expected
-}
-
-fn can_revert_trial(
-    actual: &[Layout],
-    expected: &[Layout],
-    target_key: &str,
-    applied: bool,
-) -> bool {
-    if can_revert(actual, expected) {
-        return true;
-    }
-    // If the trial never reached `expected` (before any confirmation dialog was
-    // shown, e.g. driver altered color depth, HDR, or fractional mHz during
-    // mode set), still undo our own switch as long as display topology matches.
-    !applied && same_topology(actual, expected, target_key)
 }
 
 pub(super) fn run(req: &Request) -> Result<bool> {
@@ -527,13 +509,10 @@ pub(super) fn run(req: &Request) -> Result<bool> {
     }
     let actual = check_read()?;
     if actual != before {
-        ensure!(
-            can_revert_trial(&actual, &expected, &req.key, applied),
-            "layout changed"
-        );
+        ensure!(can_revert(&actual, &expected), "layout changed");
         old.set(SDC_VALIDATE)?;
         ensure!(
-            can_revert_trial(&check_read()?, &expected, &req.key, applied),
+            can_revert(&check_read()?, &expected),
             "layout changed before rollback"
         );
         old.set(SDC_APPLY)?;

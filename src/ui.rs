@@ -331,7 +331,7 @@ struct Panel {
     modal_scope: FocusHandle,
     return_focus: Option<WeakFocusHandle>,
     samples: crate::diagnostics::Recorder,
-    sampling_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    sampling_gate: std::sync::Arc<crate::diagnostics::UiCapture>,
     opened: std::time::Instant,
     editors: Option<Box<Editors>>,
     coords: Option<Coordinates>,
@@ -734,8 +734,11 @@ fn action_icon(
 }
 impl Drop for Panel {
     fn drop(&mut self) {
-        self.sampling_gate
-            .store(false, std::sync::atomic::Ordering::Release);
+        if self.v.cfg.sampling {
+            // A quick close can beat the background executor to the first sample.
+            let _ = self.sampling_gate.initial();
+        }
+        self.sampling_gate.cancel();
         self.sampling_task = None;
         if self.v.cfg.sampling {
             self.samples
@@ -802,16 +805,13 @@ impl Panel {
 
     fn sync_sampling(&mut self, first: bool, cx: &mut Context<Self>) {
         // Disarm any previously running background capture before replacing the task.
-        self.sampling_gate
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.sampling_gate.cancel();
         self.sampling_task = None;
         let now = jiff::Timestamp::now().as_second();
         if !self.v.cfg.sampling {
             self.samples.record(false, now, "ui", self.page as u8);
             return;
         }
-        let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.sampling_gate = gate.clone();
         self.samples.mark_attempted(now);
         let initial_event = if first {
             SampleEvent::UiOpen
@@ -819,20 +819,18 @@ impl Panel {
             SampleEvent::Enabled
         };
         let initial_page = if first { 0 } else { self.page as u8 };
+        let gate = std::sync::Arc::new(crate::diagnostics::UiCapture::new(
+            initial_page,
+            initial_event,
+        ));
+        self.sampling_gate = gate.clone();
         self.sampling_task = Some(cx.spawn(async move |this, cx| {
             let initial_gate = gate.clone();
             let sample = cx
                 .background_executor()
-                .spawn(async move {
-                    crate::diagnostics::capture_if_active(
-                        "ui",
-                        initial_page,
-                        initial_event,
-                        &initial_gate,
-                    )
-                })
+                .spawn(async move { initial_gate.initial() })
                 .await;
-            if !gate.load(std::sync::atomic::Ordering::Acquire) {
+            if !gate.active.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
             if this
@@ -858,7 +856,7 @@ impl Panel {
                     Duration::from_secs(300)
                 };
                 cx.background_executor().timer(delay).await;
-                if !gate.load(std::sync::atomic::Ordering::Acquire) {
+                if !gate.active.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
                 let next = this
@@ -881,10 +879,15 @@ impl Panel {
                     let sample = cx
                         .background_executor()
                         .spawn(async move {
-                            crate::diagnostics::capture_if_active("ui", page, event, &step_gate)
+                            crate::diagnostics::capture_if_active(
+                                "ui",
+                                page,
+                                event,
+                                &step_gate.active,
+                            )
                         })
                         .await;
-                    if !gate.load(std::sync::atomic::Ordering::Acquire) {
+                    if !gate.active.load(std::sync::atomic::Ordering::Acquire) {
                         break;
                     }
                     if this
@@ -4378,9 +4381,7 @@ pub fn run() {
                             modal_scope: cx.focus_handle(),
                             return_focus: None,
                             samples: Default::default(),
-                            sampling_gate: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                                false,
-                            )),
+                            sampling_gate: Default::default(),
                             opened,
                             download: None,
                             failed_update: None,
