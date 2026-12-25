@@ -331,6 +331,7 @@ struct Panel {
     modal_scope: FocusHandle,
     return_focus: Option<WeakFocusHandle>,
     samples: crate::diagnostics::Recorder,
+    sampling_gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
     opened: std::time::Instant,
     editors: Option<Box<Editors>>,
     coords: Option<Coordinates>,
@@ -733,6 +734,9 @@ fn action_icon(
 }
 impl Drop for Panel {
     fn drop(&mut self) {
+        self.sampling_gate
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.sampling_task = None;
         if self.v.cfg.sampling {
             self.samples
                 .event("ui", self.page as u8, SampleEvent::UiClose, None);
@@ -755,25 +759,97 @@ impl Panel {
         let first = self.v.started == 0;
         let changed = self.v.cfg.sampling != v.cfg.sampling;
         self.v = v;
+        self.sync_peripheral_keys();
         if self.v.started != 0 && (first || changed) {
             self.sync_sampling(first, cx);
         }
     }
 
+    fn sync_peripheral_keys(&mut self) {
+        let keys: Vec<_> = self
+            .v
+            .adapters
+            .cards
+            .iter()
+            .map(|d| d.hash.clone())
+            .collect();
+        if keys != self.peripheral_keys {
+            let old = std::mem::replace(&mut self.peripheral_keys, keys);
+            for (j, id) in old.into_iter().enumerate() {
+                if 2 * j + 1 >= self.peripheral_drafts.len() {
+                    break;
+                }
+                let pair = [
+                    self.peripheral_drafts[2 * j],
+                    self.peripheral_drafts[2 * j + 1],
+                ];
+                if pair.iter().any(Option::is_some) {
+                    self.missing_drafts.insert(id, pair);
+                }
+            }
+            self.peripheral_drafts.fill(None);
+            for (i, id) in self.peripheral_keys.iter().enumerate() {
+                if 2 * i + 1 >= self.peripheral_drafts.len() {
+                    break;
+                }
+                if let Some(pair) = self.missing_drafts.remove(id) {
+                    self.peripheral_drafts[2 * i..2 * i + 2].copy_from_slice(&pair)
+                }
+            }
+            self.peripheral_editors.clear();
+        }
+    }
+
     fn sync_sampling(&mut self, first: bool, cx: &mut Context<Self>) {
-        // Dropping the old task cancels both the ready timer and periodic sampling.
+        // Disarm any previously running background capture before replacing the task.
+        self.sampling_gate
+            .store(false, std::sync::atomic::Ordering::Release);
         self.sampling_task = None;
         let now = jiff::Timestamp::now().as_second();
         if !self.v.cfg.sampling {
             self.samples.record(false, now, "ui", self.page as u8);
             return;
         }
-        if first {
-            self.samples.start("ui", now, SampleEvent::UiOpen);
+        let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.sampling_gate = gate.clone();
+        self.samples.mark_attempted(now);
+        let initial_event = if first {
+            SampleEvent::UiOpen
         } else {
-            self.samples.record(true, now, "ui", self.page as u8);
-        }
+            SampleEvent::Enabled
+        };
+        let initial_page = if first { 0 } else { self.page as u8 };
         self.sampling_task = Some(cx.spawn(async move |this, cx| {
+            let initial_gate = gate.clone();
+            let sample = cx
+                .background_executor()
+                .spawn(async move {
+                    crate::diagnostics::capture_if_active(
+                        "ui",
+                        initial_page,
+                        initial_event,
+                        &initial_gate,
+                    )
+                })
+                .await;
+            if !gate.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if this
+                .update(cx, |s, cx| {
+                    if !s.v.cfg.sampling {
+                        return;
+                    }
+                    let failed = s.samples.failed;
+                    s.samples.apply_sample(sample);
+                    if failed != s.samples.failed {
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                return;
+            }
             let mut ready = first;
             loop {
                 let delay = if ready {
@@ -782,30 +858,51 @@ impl Panel {
                     Duration::from_secs(300)
                 };
                 cx.background_executor().timer(delay).await;
-                if this
-                    .update(cx, |s, cx| {
-                        if !s.v.cfg.sampling {
-                            return;
-                        }
-                        let failed = s.samples.failed;
-                        if ready {
-                            s.samples
-                                .event("ui", s.page as u8, SampleEvent::UiReady, None);
-                        } else {
-                            s.samples.record(
-                                true,
-                                jiff::Timestamp::now().as_second(),
-                                "ui",
-                                s.page as u8,
-                            );
-                        }
-                        if failed != s.samples.failed {
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
+                if !gate.load(std::sync::atomic::Ordering::Acquire) {
                     break;
+                }
+                let next = this
+                    .read_with(cx, |s, _| {
+                        s.v.cfg.sampling.then_some((
+                            s.page as u8,
+                            if ready {
+                                SampleEvent::UiReady
+                            } else {
+                                SampleEvent::Periodic
+                            },
+                        ))
+                    })
+                    .ok();
+                let Some(maybe) = next else {
+                    break;
+                };
+                if let Some((page, event)) = maybe {
+                    let step_gate = gate.clone();
+                    let sample = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::diagnostics::capture_if_active("ui", page, event, &step_gate)
+                        })
+                        .await;
+                    if !gate.load(std::sync::atomic::Ordering::Acquire) {
+                        break;
+                    }
+                    if this
+                        .update(cx, |s, cx| {
+                            if !s.v.cfg.sampling {
+                                return;
+                            }
+                            let failed = s.samples.failed;
+                            s.samples.mark_attempted(jiff::Timestamp::now().as_second());
+                            s.samples.apply_sample(sample);
+                            if failed != s.samples.failed {
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
                 ready = false;
             }
@@ -928,13 +1025,13 @@ impl Panel {
             }
         }
     }
-    // Page navigation initializes the controls before any of their actions can run.
-    // Keep them alive afterwards, including unsaved input and scroll positions.
-    fn editors(&self) -> &Editors {
-        self.editors.as_deref().expect("editor page initialized")
+    // Page navigation initializes the controls lazily on render; callers must
+    // handle `None` safely if an action arrives before the next render pass.
+    fn editors(&self) -> Option<&Editors> {
+        self.editors.as_deref()
     }
-    fn coords(&self) -> &Coordinates {
-        self.coords.as_ref().expect("location page initialized")
+    fn coords(&self) -> Option<&Coordinates> {
+        self.coords.as_ref()
     }
     fn follow_tray(&mut self, v: &View) {
         if self.journal.error
@@ -972,12 +1069,13 @@ impl Panel {
             loop {
                 let fast_poll = this
                     .read_with(cx, |s, _| {
-                        s.page.group().is_some()
+                        let wants_fast = s.page.group().is_some()
                             || s.page == Page::Peripherals
-                            || (s.page == Page::Overview && s.connected)
+                            || s.page == Page::Overview
                             || (s.page == Page::Settings && s.safety_details)
                             || s.v.display.busy
-                            || s.v.peripherals.iter().any(|d| d.pending)
+                            || s.v.peripherals.iter().any(|d| d.pending);
+                        wants_fast && (s.connected || crate::host_revision().is_some())
                     })
                     .unwrap_or(false);
                 let interval = if first {
@@ -1459,6 +1557,7 @@ impl Panel {
                         }
                         Err(msg) => {
                             self.note = msg.into();
+                            cx.notify();
                             return;
                         }
                     }
@@ -1478,7 +1577,9 @@ impl Panel {
                 {
                     self.peripheral_editors.clear_key(&i);
                 }
-                self.peripheral_drafts[i] = r;
+                if let Some(slot) = self.peripheral_drafts.get_mut(i) {
+                    *slot = r;
+                }
                 if r.is_none() {
                     self.peripheral_editors.clear_key(&i);
                 }
@@ -1509,7 +1610,12 @@ impl Panel {
                         continue;
                     }
                     let draft_index = 2 * i + slot;
-                    let has_draft = self.peripheral_drafts[draft_index].is_some()
+                    let has_draft = self
+                        .peripheral_drafts
+                        .get(draft_index)
+                        .copied()
+                        .flatten()
+                        .is_some()
                         || (d.rule.plan.mode == 2
                             && !self.peripheral_editors.valid_offsets(&draft_index, cx));
                     if !has_draft {
@@ -1524,6 +1630,7 @@ impl Panel {
                         )),
                         Err(msg) => {
                             self.note = msg.into();
+                            cx.notify();
                             return;
                         }
                     }
@@ -1566,9 +1673,19 @@ impl Panel {
             }
             Action::Connect => {
                 if crate::host_revision().is_none() {
-                    crate::spawn("--background")
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .spawn(async { crate::spawn("--background") })
+                            .await;
+                        let _ = this.update(cx, |s, cx| {
+                            s.send(Cmd::Check, cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.send(Cmd::Check, cx);
                 }
-                self.send(Cmd::Check, cx);
             }
             Action::Cancel => {
                 self.confirm = None;
@@ -1637,6 +1754,7 @@ impl Panel {
             Action::Send(c) => self.send(c, cx),
             Action::Mode(i, m) => {
                 self.draft.plans[i].mode = m;
+                self.edits.plans += 1;
                 let offsets_valid = self
                     .editors
                     .as_ref()
@@ -1661,19 +1779,27 @@ impl Panel {
                     return;
                 }
                 self.draft.plans = self.v.cfg.plans;
-                self.editors().reset_times(&self.draft, w, cx);
+                self.edits.plans += 1;
+                if let Some(editors) = self.editors() {
+                    editors.reset_times(&self.draft, w, cx);
+                }
                 self.note = "已还原到上次保存的计划".into();
             }
-            Action::Coords => match self.coords().values(cx) {
-                Ok(pos) => {
-                    if self.v.cfg.manual != Some(pos) {
-                        let mut cfg = self.v.cfg.clone();
-                        cfg.manual = Some(pos);
-                        self.send(Cmd::Save(cfg), cx)
+            Action::Coords => {
+                let Some(coords) = self.coords() else {
+                    return;
+                };
+                match coords.values(cx) {
+                    Ok(pos) => {
+                        if self.v.cfg.manual != Some(pos) {
+                            let mut cfg = self.v.cfg.clone();
+                            cfg.manual = Some(pos);
+                            self.send(Cmd::Save(cfg), cx)
+                        }
                     }
+                    Err(err) => self.note = err.into(),
                 }
-                Err(err) => self.note = err.into(),
-            },
+            }
             Action::Geo => {
                 use windows::Devices::Geolocation::*;
                 // Read-only refreshes can overlap permission requests in either order.
@@ -1752,9 +1878,13 @@ impl Panel {
                 .detach();
             }
             Action::Logs => {
-                let _ = std::process::Command::new("explorer.exe")
-                    .arg(crate::dir())
-                    .spawn();
+                cx.background_executor()
+                    .spawn(async {
+                        let _ = std::process::Command::new("explorer.exe")
+                            .arg(crate::dir())
+                            .spawn();
+                    })
+                    .detach();
             }
             Action::Apply => {
                 let mut cfg = self.v.cfg.clone();
@@ -1772,7 +1902,7 @@ impl Panel {
                 let valid = cfg.valid()
                     && cfg.plans.iter().enumerate().all(|(i, plan)| {
                         plan.mode != 2
-                            || self.editors().valid_offsets(i, cx)
+                            || self.editors().is_none_or(|e| e.valid_offsets(i, cx))
                                 && !schedule(&ZonedDateTime::now(), *plan, cfg.pos(&self.v.state))
                                     .clash
                     });
@@ -2601,39 +2731,22 @@ impl Render for Panel {
                 );
             }
         }
-        let keys: Vec<_> = self
-            .v
-            .adapters
-            .cards
-            .iter()
-            .map(|d| d.hash.clone())
-            .collect();
-        if keys != self.peripheral_keys {
-            let old = std::mem::replace(&mut self.peripheral_keys, keys);
-            for (j, id) in old.into_iter().enumerate() {
-                let pair = [
-                    self.peripheral_drafts[2 * j],
-                    self.peripheral_drafts[2 * j + 1],
-                ];
-                if pair.iter().any(Option::is_some) {
-                    self.missing_drafts.insert(id, pair);
-                }
-            }
-            self.peripheral_drafts.fill(None);
-            for (i, id) in self.peripheral_keys.iter().enumerate() {
-                if let Some(pair) = self.missing_drafts.remove(id) {
-                    self.peripheral_drafts[2 * i..2 * i + 2].copy_from_slice(&pair)
-                }
-            }
-            self.peripheral_editors.clear();
-        }
+        self.sync_peripheral_keys();
 
         let peripherals: Vec<_> = self
             .v
             .peripherals
             .iter()
             .enumerate()
-            .map(|(i, d)| (i, 2 * i + d.slot(i), d.rule, d.configurable()))
+            .filter_map(|(i, d)| {
+                let draft_index = 2 * i + d.slot(i);
+                (draft_index < self.peripheral_drafts.len()).then_some((
+                    i,
+                    draft_index,
+                    d.rule,
+                    d.configurable(),
+                ))
+            })
             .collect();
         for (i, draft_index, saved_rule, configurable) in peripherals {
             let offset_valid = self.peripheral_editors.valid_offsets(&draft_index, cx);
@@ -2648,20 +2761,28 @@ impl Render for Panel {
                     window,
                     cx,
                     move |panel, j, val| {
-                        let base = panel.peripheral_drafts[draft_index]
-                            .unwrap_or(panel.v.peripherals[i].rule);
-                        let mut updated = base;
+                        let Some(device) = panel.v.peripherals.get(i) else {
+                            return;
+                        };
+                        let Some(slot) = panel.peripheral_drafts.get_mut(draft_index) else {
+                            return;
+                        };
+                        let mut updated = slot.unwrap_or(device.rule);
                         updated.plan.times[j] = val;
-                        panel.peripheral_drafts[draft_index] = Some(updated);
+                        *slot = Some(updated);
                     },
                     move |panel, j, val| {
-                        let base = panel.peripheral_drafts[draft_index]
-                            .unwrap_or(panel.v.peripherals[i].rule);
-                        let mut updated = base;
+                        let Some(device) = panel.v.peripherals.get(i) else {
+                            return;
+                        };
+                        let Some(slot) = panel.peripheral_drafts.get_mut(draft_index) else {
+                            return;
+                        };
+                        let mut updated = slot.unwrap_or(device.rule);
                         if let Some(n) = val {
                             updated.plan.offsets[j] = n;
                         }
-                        panel.peripheral_drafts[draft_index] = Some(updated);
+                        *slot = Some(updated);
                     },
                 );
             }
@@ -3179,7 +3300,8 @@ impl Render for Panel {
             for i in 0..2 {
                 let plan = self.draft.plans[i];
                 let sc = self.previews.get(&now, plan, pos);
-                let offset_error = plan.mode == 2 && !self.editors().valid_offsets(i, cx);
+                let offset_error =
+                    plan.mode == 2 && self.editors().is_some_and(|e| !e.valid_offsets(i, cx));
                 let invalid =
                     plan.mode == 1 && plan.times[0] == plan.times[1] || sc.clash || offset_error;
                 invalid_plan |= invalid;
@@ -3275,7 +3397,8 @@ impl Render for Panel {
                         let index = i * 2 + j;
                         let form_disabled = self.busy || has_confirm;
                         let controls = if fixed {
-                            self.editors().time(index, invalid, p, form_disabled, cx)
+                            self.editors()
+                                .map_or_else(div, |e| e.time(index, invalid, p, form_disabled, cx))
                         } else {
                             let preview = format!(
                                 "今日 {}",
@@ -3295,12 +3418,9 @@ impl Render for Panel {
                             left = left.child(preview_badge);
                             row()
                                 .gap(px(8.))
-                                .child(self.editors().offset(
-                                    index,
-                                    !self.editors().offset_valid(index, cx),
-                                    p,
-                                    form_disabled,
-                                ))
+                                .child(self.editors().map_or_else(div, |e| {
+                                    e.offset(index, !e.offset_valid(index, cx), p, form_disabled)
+                                }))
                                 .child(p.hint("分钟"))
                         };
                         panel_box =
@@ -3469,8 +3589,13 @@ impl Render for Panel {
                             ),
                     ),
             );
-            let fields = self.coords().coordinates(p, self.busy || has_confirm, cx);
-            let values = self.coords().values(cx);
+            let (fields, values) = match self.coords() {
+                Some(coords) => (
+                    coords.coordinates(p, self.busy || has_confirm, cx),
+                    coords.values(cx),
+                ),
+                None => (div(), Err("坐标输入框正在初始化")),
+            };
             let apply = self
                 .primary_btn(
                     "使用手动坐标",
@@ -4183,8 +4308,12 @@ pub fn run() {
                                 cx.background_executor()
                                     .timer(Duration::from_millis(500))
                                     .await;
+                                cx.background_executor()
+                                    .spawn(async {
+                                        crate::updates::install::gate();
+                                    })
+                                    .await;
                                 let _ = this.update(cx, |s, cx| {
-                                    crate::updates::install::gate();
                                     s.busy = false;
                                     s.note = "更新成功".into();
                                     s.send(Cmd::OpenDashboard, cx);
@@ -4249,6 +4378,9 @@ pub fn run() {
                             modal_scope: cx.focus_handle(),
                             return_focus: None,
                             samples: Default::default(),
+                            sampling_gate: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                                false,
+                            )),
                             opened,
                             download: None,
                             failed_update: None,

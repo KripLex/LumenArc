@@ -395,6 +395,8 @@ pub fn official() -> Vec<Spec> {
         .collect()
 }
 pub fn install(spec: &Spec) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let i = super::super::plans::OFFICIAL
         .iter()
         .position(|id| *id == spec.manifest.device.id)
@@ -414,13 +416,37 @@ pub fn install(spec: &Spec) -> Result<()> {
     ] {
         use std::io::Write;
         let dest = dir.join(file);
-        if !dest.try_exists()? {
-            let temp = dir.join(format!(".{}-{}.tmp", file, std::process::id()));
-            let mut out = File::create_new(&temp)?;
-            out.write_all(bytes)?;
-            out.sync_all()?;
-            drop(out);
-            fs::rename(temp, dest)?;
+        let meta = dest.symlink_metadata().ok();
+        let regular_file = meta
+            .as_ref()
+            .is_some_and(|m| m.is_file() && !m.file_type().is_symlink());
+        let unchanged = regular_file && fs::read(&dest).ok().as_deref() == Some(bytes);
+        if !unchanged {
+            if meta.as_ref().is_some_and(|m| m.file_type().is_symlink()) {
+                let _ = fs::remove_file(&dest);
+            }
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let temp = dir.join(format!(".{}-{}-{seq}.tmp", file, std::process::id()));
+            let result = (|| -> Result<()> {
+                let mut out = File::create_new(&temp)?;
+                out.write_all(bytes)?;
+                out.sync_all()?;
+                drop(out);
+                let mut renamed = fs::rename(&temp, &dest);
+                for _ in 0..5 {
+                    if renamed.is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    renamed = fs::rename(&temp, &dest);
+                }
+                renamed?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(&temp);
+            }
+            result?;
         }
     }
     Ok(())

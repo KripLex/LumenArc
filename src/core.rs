@@ -266,10 +266,10 @@ fn scan_horizon(
 }
 
 fn solar_events(d: Date, pos: [f64; 2], mut emit: impl FnMut(i64, bool)) {
-    let base = TimeZone::UTC
-        .to_timestamp(d.at(0, 0, 0, 0))
-        .unwrap()
-        .as_second();
+    let Ok(base_ts) = TimeZone::UTC.to_timestamp(d.at(0, 0, 0, 0)) else {
+        return;
+    };
+    let base = base_ts.as_second();
     if pos[0].abs() >= 65. {
         // The daily cosine contributes about (2π / 1440)² * cos(lat)
         // per minute². Allow for the equation of time and slow declination
@@ -378,9 +378,14 @@ pub fn schedule(now: &ZonedDateTime, p: Plan, pos: Option<[f64; 2]>) -> Schedule
     let day = now.date();
     for r in 0i64..=370 {
         for delta in [-r, r].into_iter().take(if r == 0 { 1 } else { 2 }) {
-            let d = day + delta.days();
+            let Ok(d) = day.checked_add(delta.days()) else {
+                continue;
+            };
             let mut record = |t: i64, light: bool| {
-                if z.to_datetime(Timestamp::from_second(t).unwrap()).date() == day {
+                let Ok(ts) = Timestamp::from_second(t) else {
+                    return;
+                };
+                if z.to_datetime(ts).date() == day {
                     out.today[usize::from(!light)] = Some(t);
                 }
                 events.push((t, light));

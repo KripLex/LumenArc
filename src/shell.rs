@@ -3,19 +3,34 @@
 use crate::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-const UI_OWNER: windows_sys::core::PCWSTR = windows_sys::w!("LumenArc.SettingsOwner");
 const QUIT_PROPERTY: windows_sys::core::PCWSTR = windows_sys::w!("LumenArc.RequestExit");
 
+fn ui_owner_prop() -> &'static [u16] {
+    static PROP: OnceLock<Vec<u16>> = OnceLock::new();
+    PROP.get_or_init(|| wide(&format!("LumenArc.SettingsOwner.{}", instance())))
+}
+
 // A marker on the actual window follows its lifetime, even if the host
-// restarts. Avoid sending close requests to an unrelated matching title.
+// restarts. Scope it to `instance()` and enumerate all top-level windows so
+// neither an unrelated same-title window nor another sandbox/production copy
+// can mask or be confused with this instance's settings window.
 pub(crate) unsafe fn settings_window() -> Option<HWND> {
-    let ui = FindWindowW(null(), wide(ui::title()).as_ptr());
-    if ui.is_null() {
-        return None;
+    unsafe extern "system" fn find(hwnd: HWND, param: isize) -> i32 {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 && GetPropW(hwnd, ui_owner_prop().as_ptr()) as usize == pid as usize {
+                *(param as *mut HWND) = hwnd;
+                return 0;
+            }
+            1
+        }
     }
-    let mut pid = 0;
-    GetWindowThreadProcessId(ui, &mut pid);
-    (pid != 0 && GetPropW(ui, UI_OWNER) as usize == pid as usize).then_some(ui)
+    let mut found: HWND = null_mut();
+    unsafe {
+        EnumWindows(Some(find), (&raw mut found) as isize);
+    }
+    (!found.is_null()).then_some(found)
 }
 
 // Installed and portable copies share the same mutexes and pipe. Only ask
@@ -239,6 +254,8 @@ unsafe extern "system" fn settings_proc(
                 let _ = sender.try_send(());
             }
             WM_NCDESTROY => {
+                RemovePropW(hwnd, ui_owner_prop().as_ptr());
+                RemovePropW(hwnd, QUIT_PROPERTY);
                 RemoveWindowSubclass(hwnd, Some(settings_proc), id);
                 sender.close();
             }
@@ -317,7 +334,11 @@ pub fn attach(window: &gpui::Window, dark: bool, mica: bool) {
         for (kind, small) in [(ICON_SMALL, true), (ICON_BIG, false)] {
             SendMessageW(hwnd, WM_SETICON, kind as usize, app_icon(small) as isize);
         }
-        SetPropW(hwnd, UI_OWNER, std::process::id() as usize as HANDLE);
+        SetPropW(
+            hwnd,
+            ui_owner_prop().as_ptr(),
+            std::process::id() as usize as HANDLE,
+        );
     }
     sync_titlebar(window, dark);
     apply_mica(window, mica);

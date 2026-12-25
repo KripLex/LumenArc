@@ -222,8 +222,9 @@ impl Journal {
             self.rows = prior.rows;
             self.unread = false;
         }
-        self.error =
-            crate::background::save(FILE, &serde_json::to_vec(&self.rows).unwrap()).is_err();
+        self.error = serde_json::to_vec(&self.rows)
+            .ok()
+            .is_none_or(|bytes| crate::background::save(FILE, &bytes).is_err());
         if !self.error {
             self.revision = self.revision.wrapping_add(1);
             self.dirty = false;

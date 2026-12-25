@@ -875,9 +875,14 @@ impl Worker {
         Arc::get_mut(&mut self.activity).is_some()
     }
     pub fn shutdown(&mut self) {
+        if self.send.take().is_none() {
+            return;
+        }
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.trial_guard.lock().unwrap().take();
-        self.send.take();
+        self.trial_guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if self
             .done
             .recv_timeout(std::time::Duration::from_millis(1200))

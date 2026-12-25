@@ -120,13 +120,19 @@ pub fn launch_tracked(
     req: &impl Serialize,
     started: &mut bool,
 ) -> anyhow::Result<Option<bool>> {
+    use anyhow::Context;
     use std::process::{Command, Stdio};
     let mut child = Command::new(std::env::current_exe()?)
         .arg(worker)
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()?;
     *started = true;
-    serde_json::to_writer(child.stdin.take().unwrap(), req)?;
+    let stdin = child.stdin.take().context("stdin")?;
+    serde_json::to_writer(stdin, req)?;
+    // Never kill the worker on a wall-clock timeout: it is the sole owner of
+    // hardware rollback state and may legitimately wake from sleep to revert.
     match child.wait()?.code() {
         Some(0) => Ok(Some(true)),
         Some(1) => Ok(Some(false)),

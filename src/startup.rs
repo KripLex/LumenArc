@@ -130,8 +130,8 @@ pub fn startup(set: Option<bool>, migrate: bool) -> Result<bool> {
         Ok(())
     })();
     if let Err(error) = result {
-        if changed && read(CURRENT)?.as_deref() == target {
-            change(CURRENT, current.as_deref())?;
+        if changed && read(CURRENT).is_ok_and(|v| v.as_deref() == target) {
+            let _ = change(CURRENT, current.as_deref());
         }
         return Err(error);
     }

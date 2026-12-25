@@ -64,7 +64,7 @@ pub struct Summary {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Sample {
+pub struct Sample {
     #[serde(default)]
     event: Event,
     #[serde(default)]
@@ -103,10 +103,26 @@ fn measure(page: u8, event: Event, request: Option<u64>) -> io::Result<Sample> {
         let mut handles = 0;
         if GetProcessTimes(h, &mut start, &mut end, &mut kernel, &mut user) == 0
             || GetProcessHandleCount(h, &mut handles) == 0
-            || K32GetProcessMemoryInfo(h, (&raw mut mem).cast(), mem.cb) == 0
         {
             return Err(io::Error::last_os_error());
         }
+        let (private_ws, commit, total_ws) =
+            if K32GetProcessMemoryInfo(h, (&raw mut mem).cast(), mem.cb) != 0 {
+                (
+                    mem.PrivateWorkingSetSize,
+                    mem.PrivateUsage,
+                    mem.WorkingSetSize,
+                )
+            } else {
+                let mut legacy = PROCESS_MEMORY_COUNTERS_EX {
+                    cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+                    ..Default::default()
+                };
+                if K32GetProcessMemoryInfo(h, (&raw mut legacy).cast(), legacy.cb) == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                (0, legacy.PrivateUsage, legacy.WorkingSetSize)
+            };
         let at_ms = jiff::Timestamp::now().as_millisecond();
         Ok(Sample {
             at: at_ms.div_euclid(1000),
@@ -117,9 +133,9 @@ fn measure(page: u8, event: Event, request: Option<u64>) -> io::Result<Sample> {
             created_100ns: ticks(start),
             cpu_100ns: ticks(kernel) + ticks(user),
             handles,
-            private_ws: mem.PrivateWorkingSetSize,
-            commit: mem.PrivateUsage,
-            total_ws: mem.WorkingSetSize,
+            private_ws,
+            commit,
+            total_ws,
             page,
             resources: Some(resources::inspect()),
             version: [
@@ -131,13 +147,15 @@ fn measure(page: u8, event: Event, request: Option<u64>) -> io::Result<Sample> {
         })
     }
 }
-fn append(role: &str, data: &Sample) -> anyhow::Result<()> {
+static APPEND_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn append_locked(role: &str, data: &Sample) -> anyhow::Result<()> {
     let path = dir().join(format!("{role}.jsonl"));
     let mut bytes = serde_json::to_vec(data)?;
     bytes.push(b'\n');
     if path
         .metadata()
-        .is_ok_and(|m| m.len() + bytes.len() as u64 > LIMIT)
+        .is_ok_and(|m| m.len().saturating_add(bytes.len() as u64) > LIMIT)
     {
         fs::rename(&path, dir().join(format!("{role}.previous.jsonl")))?;
     }
@@ -148,23 +166,46 @@ fn append(role: &str, data: &Sample) -> anyhow::Result<()> {
         .write_all(&bytes)?;
     Ok(())
 }
+fn append(role: &str, data: &Sample) -> anyhow::Result<()> {
+    let _guard = APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    append_locked(role, data)
+}
+pub fn capture_if_active(
+    role: &str,
+    page: u8,
+    event: Event,
+    active: &std::sync::atomic::AtomicBool,
+) -> Option<Sample> {
+    if !active.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    let sample = measure(page, event, None).ok()?;
+    let _guard = APPEND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !active.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    append_locked(role, &sample).ok()?;
+    Some(sample)
+}
+
 impl Recorder {
-    pub fn event(&mut self, role: &str, page: u8, event: Event, request: Option<u64>) {
-        let ok = measure(page, event, request).is_ok_and(|s| {
-            if append(role, &s).is_ok() {
-                self.last = Some(s.at);
-                self.latest = Some(Summary {
-                    handles: s.handles,
-                    private_ws: s.private_ws,
-                    threads: s.resources.as_ref().and_then(|r| r.threads),
-                    user: s.resources.as_ref().map(|r| r.user),
-                    gdi: s.resources.as_ref().map(|r| r.gdi),
-                });
-                true
-            } else {
-                false
-            }
-        });
+    pub fn mark_attempted(&mut self, now: i64) {
+        self.attempted = Some(now);
+    }
+    pub fn apply_sample(&mut self, sample: Option<Sample>) {
+        let ok = if let Some(s) = sample {
+            self.last = Some(s.at);
+            self.latest = Some(Summary {
+                handles: s.handles,
+                private_ws: s.private_ws,
+                threads: s.resources.as_ref().and_then(|r| r.threads),
+                user: s.resources.as_ref().map(|r| r.user),
+                gdi: s.resources.as_ref().map(|r| r.gdi),
+            });
+            true
+        } else {
+            false
+        };
         if !ok && !self.failed {
             crate::background::log("性能采样写入失败")
         }
@@ -172,6 +213,12 @@ impl Recorder {
             crate::background::log("性能采样写入恢复")
         }
         self.failed = !ok;
+    }
+    pub fn event(&mut self, role: &str, page: u8, event: Event, request: Option<u64>) {
+        let sample = measure(page, event, request)
+            .ok()
+            .and_then(|s| append(role, &s).ok().map(|()| s));
+        self.apply_sample(sample);
     }
     pub fn start(&mut self, role: &str, now: i64, event: Event) {
         self.attempted = Some(now);

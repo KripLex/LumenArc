@@ -54,17 +54,27 @@ fn property(node: u32, pid: u32, expected: u32) -> Option<u8> {
 }
 
 fn node_for(address: u64) -> Option<u32> {
+    const CR_BUFFER_SMALL: u32 = 0x1A;
     let target = format!("DEV_{address:012X}");
     let flags = CM_GETIDLIST_FILTER_ENUMERATOR | CM_GETIDLIST_FILTER_PRESENT;
     for bus in [w!("BTHLE"), w!("BTHENUM")] {
-        let mut size = 0;
-        if unsafe { CM_Get_Device_ID_List_SizeW(&mut size, bus, flags) } != CR_SUCCESS {
-            continue;
+        let mut ids = None;
+        for _ in 0..4 {
+            let mut size = 0;
+            if unsafe { CM_Get_Device_ID_List_SizeW(&mut size, bus, flags) } != CR_SUCCESS {
+                break;
+            }
+            let mut buf = vec![0u16; size as usize];
+            let cr = unsafe { CM_Get_Device_ID_ListW(bus, buf.as_mut_ptr(), size, flags) };
+            if cr == CR_BUFFER_SMALL {
+                continue;
+            }
+            if cr == CR_SUCCESS {
+                ids = Some(buf);
+            }
+            break;
         }
-        let mut ids = vec![0u16; size as usize];
-        if unsafe { CM_Get_Device_ID_ListW(bus, ids.as_mut_ptr(), size, flags) } != CR_SUCCESS {
-            continue;
-        }
+        let Some(ids) = ids else { continue };
         for id in ids.split_inclusive(|c| *c == 0) {
             if String::from_utf16_lossy(id)
                 .split('\\')
@@ -110,22 +120,35 @@ pub(super) fn connected(model: usize) -> Option<Reading> {
         .as_ref()?;
     let (tx, rx) = mpsc::sync_channel(1);
     scanner.try_send((model, tx)).ok()?;
-    rx.recv_timeout(std::time::Duration::from_secs(4))
+    rx.recv_timeout(std::time::Duration::from_millis(4500))
         .ok()
         .flatten()
 }
 
 fn scan(model: usize) -> Option<Reading> {
+    // WinRT Windows.Foundation.AsyncStatus ABI values.
+    const ASYNC_STARTED: i32 = 0;
+    const ASYNC_COMPLETED: i32 = 1;
     // Enumerate local paired BLE interfaces without starting a discovery scan.
-    let devices = DeviceInformation::FindAllAsyncAqsFilter(
+    let op = DeviceInformation::FindAllAsyncAqsFilter(
         &BluetoothLEDevice::GetDeviceSelectorFromConnectionStatus(
             BluetoothConnectionStatus::Connected,
         )
         .ok()?,
     )
-    .ok()?
-    .join()
     .ok()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3800);
+    while op.Status().ok()?.0 == ASYNC_STARTED {
+        if std::time::Instant::now() >= deadline {
+            let _ = op.Cancel();
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+    if op.Status().ok()?.0 != ASYNC_COMPLETED {
+        return None;
+    }
+    let devices = op.GetResults().ok()?;
     let mut found = None;
     for device in devices {
         let Ok(name) = device.Name() else { continue };

@@ -814,9 +814,10 @@ pub(crate) fn day_intervals(
 }
 
 fn stamp_fraction(now: &ZonedDateTime, stamp: i64) -> f32 {
-    let local = now
-        .time_zone()
-        .to_datetime(Timestamp::from_second(stamp).unwrap());
+    let Ok(ts) = Timestamp::from_second(stamp) else {
+        return 0.;
+    };
+    let local = now.time_zone().to_datetime(ts);
     (f32::from(local.hour()) * 3600. + f32::from(local.minute()) * 60. + f32::from(local.second()))
         / 86400.
 }

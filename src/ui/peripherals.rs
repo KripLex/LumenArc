@@ -151,7 +151,12 @@ impl Panel {
                     return false;
                 }
                 let draft_index = 2 * i + d.slot(i);
-                let rule = self.peripheral_drafts[draft_index].unwrap_or(d.rule);
+                let rule = self
+                    .peripheral_drafts
+                    .get(draft_index)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(d.rule);
                 rule.plan.mode == 2 && !self.peripheral_editors.valid_offsets(&draft_index, cx)
             })
     }
@@ -163,8 +168,15 @@ impl Panel {
         cx: &App,
     ) -> Result<Rule, &'static str> {
         let draft_index = 2 * i + slot;
-        let d = self.v.peripherals[i];
-        let mut rule = self.peripheral_drafts[draft_index].unwrap_or(d.rule);
+        let Some(&d) = self.v.peripherals.get(i) else {
+            return Err("设备列表已变化，请重试");
+        };
+        let mut rule = self
+            .peripheral_drafts
+            .get(draft_index)
+            .copied()
+            .flatten()
+            .unwrap_or(d.rule);
         let mode = rule.plan.mode;
         if mode != 1 && rule.plan.times[0] == rule.plan.times[1] {
             rule.plan.times = d.rule.plan.times;
@@ -243,7 +255,7 @@ impl Panel {
             let choices = d.choices(i);
             let slot = d.slot(i);
             let draft_index = 2 * i + slot;
-            let draft = self.peripheral_drafts[draft_index];
+            let draft = self.peripheral_drafts.get(draft_index).copied().flatten();
             let rule = draft.unwrap_or(d.rule);
             let mode = rule.plan.mode;
             let offset_invalid = if mode == 2 {
@@ -521,7 +533,11 @@ impl Panel {
                         reader
                             .upgrade()
                             .map(|s| {
-                                s.read(cx).peripheral_drafts[draft_index]
+                                s.read(cx)
+                                    .peripheral_drafts
+                                    .get(draft_index)
+                                    .copied()
+                                    .flatten()
                                     .unwrap_or(saved_rule)
                                     .plan
                                     .times[j]
@@ -529,10 +545,15 @@ impl Panel {
                             .unwrap_or(saved_rule.plan.times[j])
                     },
                     move |panel, j, next| {
-                        let mut updated = panel.peripheral_drafts[draft_index]
-                            .unwrap_or(panel.v.peripherals[i].rule);
+                        let Some(device) = panel.v.peripherals.get(i) else {
+                            return;
+                        };
+                        let Some(slot) = panel.peripheral_drafts.get_mut(draft_index) else {
+                            return;
+                        };
+                        let mut updated = slot.unwrap_or(device.rule);
                         updated.plan.times[j] = next;
-                        panel.peripheral_drafts[draft_index] = Some(updated);
+                        *slot = Some(updated);
                     },
                 );
                 for line in time_rows {
@@ -689,8 +710,14 @@ impl Panel {
                 continue;
             }
             let draft_index = 2 * i + slot;
-            remaining -= usize::from(self.peripheral_drafts[draft_index].is_some());
-            let has_draft = self.peripheral_drafts[draft_index].is_some()
+            let draft_present = self
+                .peripheral_drafts
+                .get(draft_index)
+                .copied()
+                .flatten()
+                .is_some();
+            remaining = remaining.saturating_sub(usize::from(draft_present));
+            let has_draft = draft_present
                 || (d.rule.plan.mode == 2
                     && !self.peripheral_editors.valid_offsets(&draft_index, cx));
             if has_draft && let Err(err) = self.validate_peripheral(i, slot, cx) {

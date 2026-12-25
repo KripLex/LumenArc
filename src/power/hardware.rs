@@ -132,8 +132,12 @@ pub(crate) fn screen_id(path: &str) -> String {
     format!("screen-{hash:016x}")
 }
 unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, p: isize) -> i32 {
-    (*(p as *mut Vec<HMONITOR>)).push(h);
-    1
+    if p == 0 {
+        return 0;
+    }
+    let monitors = &mut *(p as *mut Vec<HMONITOR>);
+    monitors.push(h);
+    i32::from(monitors.len() <= 16)
 }
 fn screens(out: &mut Vec<Device>, r: &mut Report) {
     let mut panels = wmi::panels().unwrap_or_default();
@@ -156,7 +160,7 @@ fn screens(out: &mut Vec<Device>, r: &mut Report) {
         info.monitorInfo.cbSize = size_of_val(&info) as u32;
         let mut paths = Vec::new();
         unsafe {
-            if GetMonitorInfoW(h, &mut info.monitorInfo) == 0 {
+            if GetMonitorInfoW(h, (&raw mut info).cast::<MONITORINFO>()) == 0 {
                 r.incomplete = true;
                 continue;
             }

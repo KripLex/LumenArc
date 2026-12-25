@@ -474,7 +474,9 @@ impl Coordinates {
                         cx.notify();
                     }
                     InputEvent::PressEnter { .. } if i == 0 => {
-                        s.coords().coordinates[1].focus_handle(cx).focus(w, cx)
+                        if let Some(coords) = s.coords() {
+                            coords.coordinates[1].focus_handle(cx).focus(w, cx)
+                        }
                     }
                     InputEvent::PressEnter { .. } => s.act(Action::Coords, w, cx),
                     _ => (),
@@ -507,7 +509,10 @@ impl Coordinates {
                             let Some(values) = s.edits.paste_coordinates(item) else {
                                 return false;
                             };
-                            for (field, value) in s.coords().coordinates.iter().zip(values) {
+                            let Some(coords) = s.coords() else {
+                                return false;
+                            };
+                            for (field, value) in coords.coordinates.iter().zip(values) {
                                 field.update(cx, |f, cx| f.set_value(value, w, cx));
                             }
                             s.note = "已填入两项坐标，请核对后保存".into();
@@ -899,8 +904,9 @@ impl Editors {
                     panel.edits.plans += 1;
                     panel.draft.plans[index / 2].times[index % 2] = next;
                     let chosen = clock(next);
-                    panel.editors().times[index]
-                        .update(cx, |state, cx| state.set_time(chosen, w, cx));
+                    if let Some(editors) = panel.editors() {
+                        editors.times[index].update(cx, |state, cx| state.set_time(chosen, w, cx));
+                    }
                     panel.note.clear();
                     cx.notify()
                 });

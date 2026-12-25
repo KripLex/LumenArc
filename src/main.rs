@@ -46,8 +46,15 @@ fn sandbox() -> bool {
 fn dir() -> PathBuf {
     if let Some(d) = test_dir() {
         d.into()
+    } else if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+        PathBuf::from(base).join("LumenArc")
+    } else if let Some(home) = std::env::var_os("USERPROFILE") {
+        PathBuf::from(home)
+            .join("AppData")
+            .join("Local")
+            .join("LumenArc")
     } else {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap()).join("LumenArc")
+        std::env::temp_dir().join("LumenArc")
     }
 }
 fn host_class() -> &'static [u16] {
@@ -101,9 +108,11 @@ fn instance_lock(s: &str) -> Option<std::os::windows::io::OwnedHandle> {
     }
 }
 fn spawn(arg: &str) {
-    let _ = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg(arg)
-        .spawn();
+    let Ok(exe) = std::env::current_exe() else {
+        background::log("无法获取程序路径，跳过启动子进程");
+        return;
+    };
+    let _ = std::process::Command::new(exe).arg(arg).spawn();
 }
 fn show() {
     unsafe {
@@ -167,6 +176,9 @@ fn tray_items(paused: bool) -> [(&'static str, Cmd); 4] {
 }
 unsafe fn menu(h: HWND) {
     let m = CreatePopupMenu();
+    if m.is_null() {
+        return;
+    }
     let items = tray_items(TRAY_PAUSED.load(std::sync::atomic::Ordering::Relaxed));
     for (i, (s, _)) in items.iter().enumerate() {
         if i == items.len() - 1 {
@@ -180,11 +192,15 @@ unsafe fn menu(h: HWND) {
     let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, h, null());
     DestroyMenu(m);
     PostMessageW(h, WM_NULL, 0, 0);
-    if id > 0 {
-        if matches!(items[id as usize - 1].1, Cmd::Quit) && shell::ask_ui_to_quit() {
+    if let Some((_, cmd)) = usize::try_from(id)
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| items.get(i))
+    {
+        if matches!(cmd, Cmd::Quit) && shell::ask_ui_to_quit() {
             return;
         }
-        dispatch(items[id as usize - 1].1.clone())
+        dispatch(cmd.clone())
     }
 }
 fn dispatch(c: Cmd) {
@@ -192,6 +208,12 @@ fn dispatch(c: Cmd) {
         let _ = tx.send((c, None));
     }
 }
+static HOST_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn mark_host_exiting() {
+    HOST_EXITING.store(true, std::sync::atomic::Ordering::Release);
+}
+
 unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
     match m {
         v if v == WM_APP + 1 => match l as u32 {
@@ -230,6 +252,26 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             });
             return 1;
         }
+        WM_CLOSE => {
+            if HOST_EXITING.load(std::sync::atomic::Ordering::Acquire) {
+                DestroyWindow(h);
+            } else {
+                dispatch(Cmd::Quit);
+            }
+        }
+        WM_ENDSESSION => {
+            if w != 0 {
+                dispatch(Cmd::ForceQuit);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !HOST_EXITING.load(std::sync::atomic::Ordering::Acquire)
+                    && std::time::Instant::now() < deadline
+                {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                shell::shutdown();
+                icon(h, NIM_DELETE);
+            }
+        }
         WM_DESTROY => {
             shell::shutdown();
             icon(h, NIM_DELETE);
@@ -242,8 +284,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
 unsafe fn host() {
     let class = host_class();
     let name = class.as_ptr();
-    TASK.set(RegisterWindowMessageW(windows_sys::w!("TaskbarCreated")))
-        .ok();
+    let taskbar_msg = RegisterWindowMessageW(windows_sys::w!("TaskbarCreated"));
+    if taskbar_msg != 0 {
+        TASK.set(taskbar_msg).ok();
+    }
     let wc = WNDCLASSW {
         hInstance: GetModuleHandleW(null()),
         lpfnWndProc: Some(proc),
@@ -270,7 +314,8 @@ unsafe fn host() {
         .nth(1)
         .is_some_and(|s| s == "--update-host")
     {
-        updates::install::gate()
+        updates::install::gate();
+        updates::install::cleanup();
     }
     icon(h, NIM_ADD);
     let (tx, rx) = mpsc::channel();
@@ -281,12 +326,16 @@ unsafe fn host() {
     native::watch(tx.clone());
     ipc::server(tx.clone());
     let id = h as usize;
-    thread::spawn(move || background::run(rx, tx, id));
+    let worker = thread::spawn(move || background::run(rx, tx, id));
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if !HOST_EXITING.load(std::sync::atomic::Ordering::Acquire) {
+        dispatch(Cmd::ForceQuit);
+    }
+    let _ = worker.join();
     if source != 0 {
         UnregisterPowerSettingNotification(source);
     }
@@ -322,8 +371,8 @@ fn main() {
         }
         return;
     }
-    let arg = std::env::args().nth(1);
-    let mode = arg.as_deref();
+    let arg = std::env::args_os().nth(1);
+    let mode = arg.as_deref().and_then(std::ffi::OsStr::to_str);
     if mode == Some("--quit-for-uninstall") {
         // Never initialize the profile or start a new host from the uninstaller.
         std::process::exit(i32::from(shell::request_uninstall_exit().is_err()));
@@ -332,7 +381,10 @@ fn main() {
         std::process::exit(i32::from(updates::install::worker().is_err()))
     }
     if mode == Some("--test-update") && sandbox() {
-        let v = std::env::args().nth(2).unwrap_or_default();
+        let v = std::env::args_os()
+            .nth(2)
+            .and_then(|s| s.into_string().ok())
+            .unwrap_or_default();
         let result =
             updates::install::channel().and_then(|kind| updates::install::begin(&v, kind, |_| {}));
         let _ = std::fs::write(dir().join("test-update.txt"), format!("{result:?}"));
@@ -346,7 +398,7 @@ fn main() {
     if background && !single("Host") {
         return;
     }
-    if background || !trial && mode != Some("--probe") {
+    if !trial && mode != Some("--probe") {
         updates::install::cleanup();
     }
     let old = wide(&format!("Solume.Host.{}", instance()));
@@ -370,15 +422,27 @@ fn main() {
         }
         std::process::exit(3)
     }
-    match std::env::args().nth(1).as_deref() {
+    match mode {
         Some("--background" | "--update-host") => unsafe { host() },
         Some("--probe") if sandbox() => {
-            let c = serde_json::from_str(&std::env::args().nth(2).unwrap()).unwrap();
+            let raw = std::env::args_os()
+                .nth(2)
+                .and_then(|s| s.into_string().ok())
+                .unwrap_or_default();
+            let c = serde_json::from_str(&raw).unwrap_or_else(|e| {
+                background::log(&format!("Probe arg: {e}"));
+                std::process::exit(2)
+            });
             let v = call(c).unwrap_or_else(|e| {
                 background::log(&format!("Probe: {e}"));
                 std::process::exit(2)
             });
-            std::fs::write(dir().join("probe.json"), serde_json::to_vec(&v).unwrap()).unwrap()
+            let Ok(bytes) = serde_json::to_vec(&v) else {
+                std::process::exit(2)
+            };
+            if std::fs::write(dir().join("probe.json"), bytes).is_err() {
+                std::process::exit(2)
+            }
         }
         _ => {
             // The launcher is the settings process. The resident host is still

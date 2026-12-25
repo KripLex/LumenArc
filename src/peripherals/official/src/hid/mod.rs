@@ -17,23 +17,31 @@ use windows_sys::Win32::{
 };
 
 fn paths() -> Option<Vec<String>> {
+    const CR_BUFFER_SMALL: u32 = 0x1A;
     unsafe {
         let mut guid = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
-        let mut n = 0;
-        if CM_Get_Device_Interface_List_SizeW(&mut n, &guid, null(), 0) != 0 {
-            return None;
+        for _ in 0..4 {
+            let mut n = 0;
+            if CM_Get_Device_Interface_List_SizeW(&mut n, &guid, null(), 0) != 0 {
+                return None;
+            }
+            let mut b = vec![0u16; n as usize];
+            let cr = CM_Get_Device_Interface_ListW(&guid, null(), b.as_mut_ptr(), n, 0);
+            if cr == CR_BUFFER_SMALL {
+                continue;
+            }
+            if cr != 0 {
+                return None;
+            }
+            return Some(
+                b.split(|&x| x == 0)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from_utf16_lossy)
+                    .collect(),
+            );
         }
-        let mut b = vec![0u16; n as usize];
-        if CM_Get_Device_Interface_ListW(&guid, null(), b.as_mut_ptr(), n, 0) != 0 {
-            return None;
-        }
-        Some(
-            b.split(|&x| x == 0)
-                .filter(|s| !s.is_empty())
-                .map(String::from_utf16_lossy)
-                .collect(),
-        )
+        None
     }
 }
 
@@ -286,8 +294,28 @@ pub(super) fn start(
         let mut link: Option<Link> = None;
         let mut session = jiff::Timestamp::now().as_millisecond() as u64;
         let mut values = [Reading::default(); 2];
+        let mut path_errors = 0u8;
         loop {
-            let all = paths().unwrap_or_default();
+            let Some(all) = paths() else {
+                path_errors = path_errors.saturating_add(1);
+                if path_errors >= 5 {
+                    path_errors = 0;
+                    if tx.send(Report::Status(model, values)).is_err() {
+                        return;
+                    }
+                }
+                match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(Work::Write { .. }) => {
+                        if tx.send(Report::Deferred).is_err() {
+                            return;
+                        }
+                    }
+                    Ok(Work::Refresh) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                continue;
+            };
+            path_errors = 0;
             // Prefer a direct USB collection. Never fall through to the
             // receiver if the USB identity is ambiguous.
             let usb = model * 2;
@@ -375,8 +403,9 @@ pub(super) fn start(
                             }
                             break;
                         };
-                        let result =
-                            config::apply(interface, &l.file, from, to, &backup_dir(), current);
+                        let result = backup_dir().and_then(|dir| {
+                            config::apply(interface, &l.file, from, to, &dir, current)
+                        });
                         if matches!(result, Ok(false)) {
                             let _ = tx.send(Report::Deferred);
                             break;
@@ -390,7 +419,14 @@ pub(super) fn start(
                         break;
                     }
                     Err(Disconnected) => return,
-                    Err(Timeout) => {}
+                    Err(Timeout) => {
+                        if interface != 3 {
+                            break;
+                        }
+                    }
+                }
+                if interface != 3 {
+                    break;
                 }
                 let Some(l) = &link else { break };
                 let f = &l.file;
@@ -403,7 +439,7 @@ pub(super) fn start(
                 };
                 // An event carries no model ID. Re-probe pairing and status
                 // before publishing any value, even on an existing handle.
-                if interface == 3 && event(&b[..n]).is_some() {
+                if event(&b[..n]).is_some() {
                     break;
                 }
             }
@@ -411,12 +447,13 @@ pub(super) fn start(
     });
     wake
 }
-fn backup_dir() -> std::path::PathBuf {
-    std::env::var_os("LOCALAPPDATA")
+fn backup_dir() -> anyhow::Result<std::path::PathBuf> {
+    use anyhow::Context;
+    Ok(std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
-        .expect("LOCALAPPDATA")
+        .context("LOCALAPPDATA")?
         .join("LumenArc")
-        .join("peripheral-backups")
+        .join("peripheral-backups"))
 }
 
 #[cfg(test)]

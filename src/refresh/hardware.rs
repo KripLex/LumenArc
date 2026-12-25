@@ -64,29 +64,35 @@ struct Config {
 }
 impl Config {
     fn read() -> Result<Self> {
+        const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
         unsafe {
-            let (mut p, mut m) = (0, 0);
-            ensure!(
-                GetDisplayConfigBufferSizes(QUERY, &mut p, &mut m) == 0
-                    && (1..=256).contains(&p)
-                    && (1..=1024).contains(&m)
-            );
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); p as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
-            ensure!(
-                QueryDisplayConfig(
+            for _ in 0..4 {
+                let (mut p, mut m) = (0, 0);
+                ensure!(
+                    GetDisplayConfigBufferSizes(QUERY, &mut p, &mut m) == 0
+                        && (1..=256).contains(&p)
+                        && (1..=1024).contains(&m)
+                );
+                let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); p as usize];
+                let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
+                let code = QueryDisplayConfig(
                     QUERY,
                     &mut p,
                     paths.as_mut_ptr(),
                     &mut m,
                     modes.as_mut_ptr(),
-                    std::ptr::null_mut()
-                ) == 0
-            );
-            paths.truncate(p as usize);
-            modes.truncate(m as usize);
-            ensure!(!paths.is_empty() && paths.len() <= 16);
-            Ok(Self { paths, modes })
+                    std::ptr::null_mut(),
+                );
+                if code == ERROR_INSUFFICIENT_BUFFER {
+                    continue;
+                }
+                ensure!(code == 0);
+                paths.truncate(p as usize);
+                modes.truncate(m as usize);
+                ensure!(!paths.is_empty() && paths.len() <= 16);
+                return Ok(Self { paths, modes });
+            }
+            anyhow::bail!("display config buffer changed repeatedly");
         }
     }
     fn set(&self, flags: u32) -> Result<()> {
@@ -125,8 +131,12 @@ impl Config {
         };
         unsafe {
             ensure!(
-                DisplayConfigGetDeviceInfo(&mut name.header) == 0
-                    && DisplayConfigGetDeviceInfo(&mut gdi.header) == 0
+                DisplayConfigGetDeviceInfo(
+                    (&raw mut name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+                ) == 0
+                    && DisplayConfigGetDeviceInfo(
+                        (&raw mut gdi).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+                    ) == 0
             )
         }
         let device = wide(&name.monitorDevicePath);
@@ -373,7 +383,12 @@ impl Config {
                     adapterId: t.adapterId,
                     id: t.id,
                 };
-                let color = if unsafe { DisplayConfigGetDeviceInfo(&mut color.header) } == 0 {
+                let color = if unsafe {
+                    DisplayConfigGetDeviceInfo(
+                        (&raw mut color).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>(),
+                    )
+                } == 0
+                {
                     Some((
                         color.colorEncoding,
                         color.bitsPerColorChannel,
@@ -427,9 +442,39 @@ impl Config {
     }
 }
 
+fn same_topology(a: &[Layout], b: &[Layout], target_key: &str) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            if y.key == target_key {
+                x.key == y.key
+                    && x.position == y.position
+                    && x.source == y.source
+                    && x.target == y.target
+            } else {
+                x == y
+            }
+        })
+}
+
 fn can_revert(actual: &[Layout], expected: &[Layout]) -> bool {
     actual == expected
 }
+
+fn can_revert_trial(
+    actual: &[Layout],
+    expected: &[Layout],
+    target_key: &str,
+    applied: bool,
+) -> bool {
+    if can_revert(actual, expected) {
+        return true;
+    }
+    // If the trial never reached `expected` (before any confirmation dialog was
+    // shown, e.g. driver altered color depth, HDR, or fractional mHz during
+    // mode set), still undo our own switch as long as display topology matches.
+    !applied && same_topology(actual, expected, target_key)
+}
+
 pub(super) fn run(req: &Request) -> Result<bool> {
     ensure!(!crate::sandbox() && crate::single("RefreshWorker"));
     let old = Config::read()?;
@@ -450,7 +495,7 @@ pub(super) fn run(req: &Request) -> Result<bool> {
         return Ok(false);
     }
     candidate.set(SDC_APPLY)?;
-    let check = || {
+    let check_read = || {
         for _ in 0..4 {
             if let Ok(v) = Config::read().and_then(|c| c.layout()) {
                 return Ok(v);
@@ -459,24 +504,40 @@ pub(super) fn run(req: &Request) -> Result<bool> {
         }
         Config::read().and_then(|c| c.layout())
     };
-    let applied = check().is_ok_and(|v| v == expected);
+    // Allow up to ~2.4 s for DSC/OLED/G-Sync monitors to finish link retraining,
+    // returning immediately once the target layout is observed. Never return a
+    // stale earlier reading if subsequent queries fail.
+    let wait_match = |target: &[Layout]| -> Result<Vec<Layout>> {
+        for _ in 0..20 {
+            if let Ok(v) = Config::read().and_then(|c| c.layout())
+                && v == target
+            {
+                return Ok(v);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        check_read()
+    };
+    let applied = wait_match(&expected).is_ok_and(|v| v == expected);
     if applied
         && (!req.trial || crate::safety::confirm("刷新率", hz(req.from), hz(req.to)))
-        && check().is_ok_and(|v| v == expected)
+        && check_read().is_ok_and(|v| v == expected)
     {
         return Ok(true);
     }
-    let actual = check()?;
+    let actual = check_read()?;
     if actual != before {
-        // Only undo our exact trial, never a third rate or color change.
-        ensure!(can_revert(&actual, &expected), "layout changed");
+        ensure!(
+            can_revert_trial(&actual, &expected, &req.key, applied),
+            "layout changed"
+        );
         old.set(SDC_VALIDATE)?;
         ensure!(
-            can_revert(&check()?, &expected),
+            can_revert_trial(&check_read()?, &expected, &req.key, applied),
             "layout changed before rollback"
         );
         old.set(SDC_APPLY)?;
-        ensure!(check()? == before);
+        ensure!(wait_match(&before)? == before);
     }
     ensure!(applied);
     Ok(false)

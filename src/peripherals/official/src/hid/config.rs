@@ -42,11 +42,17 @@ fn snapshot(i: usize, f: &File) -> Result<Vec<u8>> {
 fn backup(path: &std::path::Path, data: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut out = OpenOptions::new().write(true).create_new(true).open(path)?;
-    out.write_all(data)?;
-    out.sync_all()?;
-    drop(out);
-    ensure!(std::fs::read(path)? == data);
-    Ok(())
+    let result = (|| -> Result<()> {
+        out.write_all(data)?;
+        out.sync_all()?;
+        drop(out);
+        ensure!(std::fs::read(path)? == data);
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    result
 }
 fn target(i: usize, a: &[u8], hz: u16) -> Result<Vec<u8>> {
     let mut b = a.to_vec();
@@ -187,7 +193,19 @@ pub(super) fn apply(
     }
     ensure!(current == desired, "回读不匹配，保留备份");
     sent?;
-    std::fs::rename(&pending, &last)?;
+    let mut renamed = std::fs::rename(&pending, &last);
+    for _ in 0..15 {
+        if renamed.is_ok() {
+            break;
+        }
+        delay(100);
+        renamed = std::fs::rename(&pending, &last);
+    }
+    if renamed.is_err() {
+        // Hardware write and readback already matched; never leave the pending
+        // journal behind solely because `last-{i}.bin` was transiently locked.
+        let _ = std::fs::remove_file(&pending);
+    }
     Ok(true)
 }
 

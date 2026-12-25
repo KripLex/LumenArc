@@ -143,6 +143,8 @@ pub struct Manager {
     rescan: bool,
     warning: String,
     storage_error: bool,
+    storage_corrupt: bool,
+    save_retry_at: i64,
     pub engine: Scheduler,
 }
 fn retry_delay(interval: i64, attempts: u32) -> i64 {
@@ -166,6 +168,8 @@ impl Manager {
             tx,
             entries: Vec::new(),
             storage_error: loaded.is_none(),
+            storage_corrupt: loaded.is_none(),
+            save_retry_at: 0,
             grants: loaded.unwrap_or_default(),
             scanning: false,
             rescan: false,
@@ -278,6 +282,9 @@ impl Manager {
     pub fn writing(&self) -> bool {
         self.engine.devices.iter().any(|d| d.pending)
     }
+    pub fn busy(&self) -> bool {
+        self.writing() || self.entries.iter().any(|e| e.task.is_some())
+    }
     pub fn refresh(&mut self) {
         if self.scanning {
             return;
@@ -303,12 +310,26 @@ impl Manager {
             self.warning = "设备扫描未能启动".into()
         }
     }
+    fn save_grants(&mut self, grants: &BTreeMap<String, Grant>) -> Result<()> {
+        let data = serde_json::to_vec(grants)?;
+        if data.len() > 65536 || crate::background::save(ACCESS, &data).is_err() {
+            self.storage_error = true;
+            self.save_retry_at = jiff::Timestamp::now().as_second().saturating_add(30);
+            bail!("适配器授权记录保存失败")
+        }
+        self.storage_error = false;
+        self.save_retry_at = 0;
+        Ok(())
+    }
     fn save(&mut self) -> Result<()> {
         let data = serde_json::to_vec(&self.grants)?;
         if data.len() > 65536 || crate::background::save(ACCESS, &data).is_err() {
             self.storage_error = true;
+            self.save_retry_at = jiff::Timestamp::now().as_second().saturating_add(30);
             bail!("适配器授权记录保存失败")
         }
+        self.storage_error = false;
+        self.save_retry_at = 0;
         Ok(())
     }
     fn register(&mut self, specs: Vec<Spec>) {
@@ -634,7 +655,10 @@ impl Manager {
                         e.error = msg;
                     }
                 }
-                if written && let Some(g) = self.grants.get_mut(id) {
+                if written
+                    && let Some(g) = self.grants.get_mut(id)
+                    && g.hash == e.spec.hash
+                {
                     g.pending = !ok;
                     if !ok {
                         g.write = false;
@@ -646,16 +670,52 @@ impl Manager {
             }
         }
     }
+    fn abort_launch(&mut self, i: usize, msg: &str, undo_pending: bool) {
+        let id = self.entries[i].spec.manifest.device.id.clone();
+        let hash = self.entries[i].spec.hash.clone();
+        let op = self.entries[i].task.take();
+        let prior = self.entries[i].prior.take();
+        if let Some(Operation::Prepare { slot, .. }) = op {
+            self.engine.pending_slot[i] = Some(slot);
+        }
+        self.engine.deferred(i);
+        if undo_pending
+            && let Some(g) = self.grants.get_mut(&id)
+            && g.hash == hash
+        {
+            g.pending = false;
+            let _ = self.save();
+        }
+        let e = &mut self.entries[i];
+        e.error = msg.into();
+        if let Some(prior) = prior
+            && let Some(pair) = self.engine.plans.profiles.get_mut(&id)
+            && restore_if_unchanged(pair, prior)
+        {
+            let d = &mut self.engine.devices[i];
+            self.engine.plans.profile(&id, d.slot(i)).select(d);
+            self.engine.flush();
+            if self.engine.storage_error {
+                if let Some(g) = self.grants.get_mut(&id)
+                    && g.hash == hash
+                {
+                    g.recovery = Some(prior);
+                }
+                e.error.push_str("，原计划恢复待保存");
+            }
+        }
+        e.refresh = true;
+    }
     fn launch(&mut self, i: usize, op: Operation) {
         let spec = self.entries[i].spec.clone();
-        let hash = spec.hash.clone();
         let e = &mut self.entries[i];
         let session = e.session.clone();
         e.task = Some(op.clone());
         let tx = self.tx.clone();
+        let mut marked_pending = false;
         if matches!(op, Operation::Write { .. }) && !spec.official {
-            let granted = self
-                .grants
+            let mut next_grants = self.grants.clone();
+            let granted = next_grants
                 .get_mut(&spec.manifest.device.id)
                 .is_some_and(|g| {
                     if !g.write || g.pending || g.hash != spec.hash {
@@ -664,18 +724,17 @@ impl Manager {
                     g.pending = true;
                     true
                 });
-            if self.storage_error || !granted || self.save().is_err() {
-                let failed = if self.entries[i].prior.is_some() {
-                    Ok(Outcome::Deferred)
-                } else {
-                    Err("无法确认写入授权".into())
-                };
-                self.event(
-                    Event::Done(hash, failed),
-                    jiff::Timestamp::now().as_second(),
-                );
+            if self.storage_error || !granted {
+                self.abort_launch(i, "无法确认写入授权", false);
                 return;
             }
+            if self.save_grants(&next_grants).is_err() {
+                // No subprocess was started yet; defer without locking write access.
+                self.abort_launch(i, "适配器授权记录保存失败，本次操作未执行", false);
+                return;
+            }
+            self.grants = next_grants;
+            marked_pending = true;
         }
         if std::thread::Builder::new()
             .spawn(move || {
@@ -691,17 +750,7 @@ impl Manager {
             })
             .is_err()
         {
-            self.event(
-                Event::Done(
-                    hash,
-                    if self.entries[i].prior.is_some() {
-                        Ok(Outcome::Deferred)
-                    } else {
-                        Err("任务无法启动".into())
-                    },
-                ),
-                jiff::Timestamp::now().as_second(),
-            )
+            self.abort_launch(i, "任务无法启动", marked_pending);
         }
     }
     fn disable(&mut self, i: usize) -> Result<()> {
@@ -883,8 +932,10 @@ impl Manager {
             }
             Action::Control(_) => unreachable!(),
         }
-        self.grants.insert(id, g);
-        self.save()?;
+        let mut next_grants = self.grants.clone();
+        next_grants.insert(id, g);
+        self.save_grants(&next_grants)?;
+        self.grants = next_grants;
         let e = &mut self.entries[i];
         e.due = 0;
         e.error.clear();
@@ -899,6 +950,16 @@ impl Manager {
         paused: bool,
         next: &mut i64,
     ) {
+        if self.storage_error && !self.storage_corrupt {
+            let t = now.timestamp().as_second();
+            if t >= self.save_retry_at && self.save().is_ok() {
+                // Re-register so any disabled previews created during the outage clear.
+                self.rescan = true;
+            }
+            if self.storage_error {
+                *next = (*next).min(self.save_retry_at.max(t + 1));
+            }
+        }
         if self.rescan {
             self.refresh()
         }

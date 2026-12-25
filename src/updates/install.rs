@@ -290,11 +290,63 @@ fn signal(s: &str) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+fn redirect_stdout_to_nul() {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_GENERIC_WRITE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+    };
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetStdHandle(nstdhandle: u32) -> HANDLE;
+    }
+    unsafe extern "C" {
+        fn _open_osfhandle(osfhandle: isize, flags: i32) -> i32;
+        fn _dup2(fd1: i32, fd2: i32) -> i32;
+        fn _close(fd: i32) -> i32;
+    }
+    // Hold Rust's stdout lock so no concurrent Rust stdout write can observe a
+    // closing handle, and redirect via UCRT `_dup2` so both CRT fd 1 and Win32
+    // STD_OUTPUT_HANDLE update atomically without leaving a dangling handle.
+    let _guard = std::io::stdout().lock();
+    unsafe {
+        let old = GetStdHandle(STD_OUTPUT_HANDLE);
+        if old == GetStdHandle(STD_ERROR_HANDLE) || old == GetStdHandle(STD_INPUT_HANDLE) {
+            return;
+        }
+        let nul = CreateFileW(
+            windows_sys::w!("NUL"),
+            FILE_GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        );
+        if nul != INVALID_HANDLE_VALUE {
+            let fd = _open_osfhandle(nul as isize, 0);
+            if fd != -1 {
+                let _ = _dup2(fd, 1);
+                let _ = _close(fd);
+            } else {
+                CloseHandle(nul);
+            }
+        }
+    }
+}
 pub fn gate() {
     let mut go = [0];
     if signal(VERSION).is_err() || std::io::stdin().read_exact(&mut go).is_err() || go != *b"1" {
         std::process::exit(2)
     }
+    // The updater closes its stdout reader right after reading VERSION. Replace
+    // the broken pipe so future stdout writes never panic under panic="abort".
+    redirect_stdout_to_nul();
 }
 pub fn active(name: &str) -> bool {
     use windows_sys::Win32::{
@@ -350,7 +402,7 @@ pub fn cleanup() {
         return;
     }
     thread::spawn(move || {
-        for _ in 0..100 {
+        for _ in 0..300 {
             thread::sleep(Duration::from_millis(100));
             if active("Updater") {
                 continue;
@@ -361,6 +413,15 @@ pub fn cleanup() {
                 || stage.join("restore-failed").exists()
             {
                 return;
+            }
+            for sub in ["backup", "payload"] {
+                let path = stage.join(sub);
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+                {
+                    let _ = fs::remove_dir_all(path);
+                }
             }
             let _ = fs::remove_file(stage.join("updater.exe"));
             if fs::remove_dir(&stage).is_ok() {
@@ -464,6 +525,24 @@ fn unpack(stage: &Path, plan: &Plan) -> Result<PathBuf> {
     );
     Ok(extract)
 }
+fn remove_file_retry(path: &Path) -> Result<()> {
+    let mut result = fs::remove_file(path);
+    for _ in 0..20 {
+        match &result {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => {
+                thread::sleep(Duration::from_millis(100));
+                result = fs::remove_file(path);
+            }
+        }
+    }
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
 fn replace(src: &Path, dest: &Path) -> Result<()> {
     let mut result = fs::rename(src, dest);
     for _ in 0..20 {
@@ -549,10 +628,10 @@ fn transactional(
             // Leave the recovery marker and remaining original files in place.
             bail!("回滚未完成，请从更新目录中的 backup 恢复")
         }
-        fs::remove_file(marker)?;
+        remove_file_retry(&marker)?;
         return Err(error);
     }
-    let _ = fs::remove_file(marker);
+    let _ = remove_file_retry(&marker);
     Ok(())
 }
 fn apply(stage: &Path, exe: &Path, plan: &Plan) -> Result<()> {
@@ -583,12 +662,23 @@ fn perform(stage: &Path, exe: &Path, plan: &Plan) -> Result<()> {
     ensure!(digest(&stage.join(plan.payload()))? == plan.payload_hash);
     let timeout = Instant::now();
     loop {
-        let view = call(Cmd::UpdateExit(exe.to_owned()))?;
-        if view.msg == EXIT_OK {
-            break;
-        }
-        ensure!(view.msg == BUSY, "后台拒绝退出");
+        let last_err = match call(Cmd::UpdateExit(exe.to_owned())) {
+            Ok(view) if view.msg == EXIT_OK => break,
+            Ok(view) => {
+                ensure!(view.msg == BUSY, "后台拒绝退出");
+                None
+            }
+            Err(e) => {
+                if !active("Host") || timeout.elapsed() > Duration::from_secs(45) {
+                    return Err(e);
+                }
+                Some(e)
+            }
+        };
         if timeout.elapsed() > Duration::from_secs(45) {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
             signal("busy")?;
             bail!("后台忙或路径不匹配")
         }
@@ -652,10 +742,12 @@ pub fn worker() -> Result<()> {
         let _ = fs::remove_file(stage.join(plan.payload()));
         for dir in ["backup", "payload"] {
             let path = stage.join(dir);
-            for f in plan.files() {
-                let _ = fs::remove_file(path.join(f));
+            if path
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = fs::remove_dir_all(path);
             }
-            let _ = fs::remove_dir(path);
         }
     }
     result

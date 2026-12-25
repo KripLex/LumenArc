@@ -39,6 +39,7 @@ impl Process {
             .spawn()?;
         let job = crate::process_job::attach(&mut child).inspect_err(|_| {
             let _ = child.kill();
+            let _ = child.wait();
         })?;
         Ok(Self { child, _job: job })
     }
@@ -54,7 +55,7 @@ impl Process {
             ensure!(start.elapsed() < Duration::from_secs(timeout), "适配器超时");
             if cancel.is_some_and(|t| t.strong_count() == 0) {
                 if let Some(stdin) = self.child.stdin.as_mut() {
-                    stdin.write_all(b"{\"op\":\"cancel\"}\n")?;
+                    let _ = stdin.write_all(b"{\"op\":\"cancel\"}\n");
                 }
                 cancel = None;
             }
@@ -90,6 +91,8 @@ impl Process {
             } else if let Some(status) = done {
                 ensure!(!persistent && status.success(), "适配器返回失败");
                 return Ok(out);
+            } else if ok == 0 && persistent {
+                bail!("适配器管道已断开");
             } else {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -204,6 +207,14 @@ impl Call<'_> {
         };
         if !m.persistent() {
             return start()?.output(a.timeout, None);
+        }
+        if args == ["status"]
+            && self
+                .process
+                .as_mut()
+                .is_some_and(|p| p.child.try_wait().ok().flatten().is_some())
+        {
+            *self.process = None;
         }
         if self.process.is_none() {
             ensure!(args == ["status"], "会话已断开");

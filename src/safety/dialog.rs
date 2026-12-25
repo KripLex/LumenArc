@@ -4,6 +4,7 @@
 use crate::fluent::Palette;
 use crate::shell::BackdropState;
 use std::{
+    cell::RefCell,
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
@@ -192,6 +193,34 @@ impl State {
             if !f.is_null() {
                 unsafe { DeleteObject((*f).cast()) };
                 *f = null_mut();
+            }
+        }
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.destroy_fonts();
+    }
+}
+
+struct StateGuard(*mut RefCell<State>);
+impl Drop for StateGuard {
+    fn drop(&mut self) {
+        // Safety: `_hwnd_guard` is declared after `StateGuard`, so the window
+        // is already destroyed and `WM_NCDESTROY` has cleared `GWLP_USERDATA`.
+        unsafe {
+            drop(Box::from_raw(self.0));
+        }
+    }
+}
+
+struct HwndGuard(HWND);
+impl Drop for HwndGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_null() && IsWindow(self.0) != 0 {
+                DestroyWindow(self.0);
             }
         }
     }
@@ -484,62 +513,107 @@ fn decode_point(l: isize) -> (i32, i32) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
-    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
     if msg == WM_NCCREATE {
-        let cs = &*(l as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        if l != 0 {
+            let cs = &*(l as *const CREATESTRUCTW);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        }
         return DefWindowProcW(hwnd, msg, w, l);
     }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
     if ptr.is_null() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
-    let st = &mut *ptr;
+    // Access `State` only via short, non-overlapping `RefCell` borrows that
+    // are dropped before any Win32 API capable of synchronously re-entering `wnd_proc`.
+    let cell = &*ptr;
     match msg {
         WM_ERASEBKGND => 1,
         WM_PAINT => {
-            paint(hwnd, st);
-            0
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                paint(hwnd, &mut st);
+                0
+            } else {
+                DefWindowProcW(hwnd, msg, w, l)
+            }
         }
         WM_TIMER if w == TIMER_ID => {
-            if Instant::now() >= st.deadline {
-                st.keep = false;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            let secs = st.remaining_secs();
-            if secs != st.last_secs {
-                st.last_secs = secs;
-                SetWindowTextW(
-                    hwnd,
-                    crate::wide(&format!("晨昏线 · {secs} 秒后恢复原值")).as_ptr(),
-                );
+            let action = if let Ok(mut st) = cell.try_borrow_mut() {
+                if Instant::now() >= st.deadline {
+                    st.keep = false;
+                    Some(None)
+                } else {
+                    let secs = st.remaining_secs();
+                    if secs != st.last_secs {
+                        st.last_secs = secs;
+                        Some(Some(secs))
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            match action {
+                Some(None) => {
+                    DestroyWindow(hwnd);
+                    return 0;
+                }
+                Some(Some(secs)) => {
+                    SetWindowTextW(
+                        hwnd,
+                        crate::wide(&format!("晨昏线 · {secs} 秒后恢复原值")).as_ptr(),
+                    );
+                }
+                None => {}
             }
             InvalidateRect(hwnd, null(), 0);
             0
         }
         WM_MOUSEMOVE => {
-            if !st.tracking_leave {
+            let need_track = cell.try_borrow().is_ok_and(|st| !st.tracking_leave);
+            if need_track {
                 let mut tme = TrackMouseEventData {
                     cb_size: size_of::<TrackMouseEventData>() as u32,
                     dw_flags: TME_LEAVE,
                     hwnd_track: hwnd,
                     dw_hover_time: 0,
                 };
-                if TrackMouseEvent(&raw mut tme) != 0 {
+                if TrackMouseEvent(&raw mut tme) != 0
+                    && let Ok(mut st) = cell.try_borrow_mut()
+                {
                     st.tracking_leave = true;
                 }
             }
             let (x, y) = decode_point(l);
-            let next = st.hit_button(x, y);
-            if next != st.hovered {
-                st.hovered = next;
+            let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                let next = st.hit_button(x, y);
+                if next != st.hovered {
+                    st.hovered = next;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if changed {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         v if v == WM_MOUSELEAVE_MSG => {
-            st.tracking_leave = false;
-            if st.hovered.take().is_some() {
+            let changed = if let Ok(mut st) = cell.try_borrow_mut() {
+                st.tracking_leave = false;
+                st.hovered.take().is_some()
+            } else {
+                false
+            };
+            if changed {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
@@ -547,10 +621,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
         WM_SETCURSOR => {
             if (l & 0xffff) as u32 == HTCLIENT {
                 let mut pt = POINT::default();
-                if GetCursorPos(&mut pt) != 0
+                let over_button = GetCursorPos(&mut pt) != 0
                     && ScreenToClient(hwnd, &mut pt) != 0
-                    && st.hit_button(pt.x, pt.y).is_some()
-                {
+                    && cell
+                        .try_borrow()
+                        .is_ok_and(|st| st.hit_button(pt.x, pt.y).is_some());
+                if over_button {
                     SetCursor(LoadCursorW(null_mut(), IDC_HAND));
                     return 1;
                 }
@@ -559,9 +635,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
         }
         WM_LBUTTONDOWN => {
             let (x, y) = decode_point(l);
-            st.pressed = st.hit_button(x, y);
-            if let Some(idx) = st.pressed {
-                st.focused = idx;
+            let pressed = if let Ok(mut st) = cell.try_borrow_mut() {
+                st.pressed = st.hit_button(x, y);
+                if let Some(idx) = st.pressed {
+                    st.focused = idx;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if pressed {
                 SetCapture(hwnd);
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -569,15 +654,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
         }
         WM_LBUTTONUP => {
             let (x, y) = decode_point(l);
-            let hit = st.hit_button(x, y);
-            let clicked = st.pressed.take().filter(|&p| Some(p) == hit);
-            if let Some(idx) = clicked {
-                st.keep = idx == 0 && Instant::now() < st.deadline;
-            }
+            let clicked = if let Ok(mut st) = cell.try_borrow_mut() {
+                let hit = st.hit_button(x, y);
+                let clicked = st.pressed.take().filter(|&p| Some(p) == hit);
+                if let Some(idx) = clicked {
+                    st.keep = idx == 0 && Instant::now() < st.deadline;
+                }
+                clicked.is_some()
+            } else {
+                false
+            };
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }
-            if clicked.is_some() {
+            if clicked {
                 DestroyWindow(hwnd);
             } else {
                 InvalidateRect(hwnd, null(), 0);
@@ -585,16 +675,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
             0
         }
         WM_CAPTURECHANGED => {
-            if st.pressed.take().is_some() {
+            let changed = cell
+                .try_borrow_mut()
+                .is_ok_and(|mut st| st.pressed.take().is_some());
+            if changed {
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         v if v == WM_DPICHANGED_MSG => {
             let new_dpi = ((w & 0xffff) as u32).max(96);
-            st.scale = new_dpi as f32 / 96.0;
-            st.destroy_fonts();
-            st.create_fonts();
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.scale = new_dpi as f32 / 96.0;
+                st.destroy_fonts();
+                st.create_fonts();
+            }
             if l != 0 {
                 let suggested = &*(l as *const RECT);
                 SetWindowPos(
@@ -612,30 +707,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> 
         }
         WM_KEYDOWN => match w {
             VK_ESCAPE => {
-                st.keep = false;
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.keep = false;
+                }
                 DestroyWindow(hwnd);
                 0
             }
             VK_TAB | VK_LEFT | VK_RIGHT => {
-                st.focused = 1 - st.focused;
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.focused = 1 - st.focused;
+                }
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
             VK_RETURN | VK_SPACE => {
-                st.keep = st.focused == 0 && Instant::now() < st.deadline;
+                if let Ok(mut st) = cell.try_borrow_mut() {
+                    st.keep = st.focused == 0 && Instant::now() < st.deadline;
+                }
                 DestroyWindow(hwnd);
                 0
             }
             _ => DefWindowProcW(hwnd, msg, w, l),
         },
         WM_CLOSE => {
-            st.keep = false;
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.keep = false;
+            }
             DestroyWindow(hwnd);
             0
         }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID);
-            st.destroy_fonts();
+            if let Ok(mut st) = cell.try_borrow_mut() {
+                st.destroy_fonts();
+            }
             PostQuitMessage(0);
             0
         }
@@ -738,7 +843,8 @@ pub(super) fn show(parameter: &str, from: String, to: String, seconds: u8) -> bo
         let y = area.top + ((area.bottom - area.top) - height) / 2;
 
         let title = crate::wide(&format!("晨昏线 · {seconds} 秒后恢复原值"));
-        let state_ptr = (&raw mut *state).cast::<std::ffi::c_void>();
+        let dark_val: i32 = i32::from(state.palette.is_dark);
+        let state_guard = StateGuard(Box::into_raw(Box::new(RefCell::new(*state))));
         let hwnd = CreateWindowExW(
             ex_style,
             class_name.as_ptr(),
@@ -751,20 +857,22 @@ pub(super) fn show(parameter: &str, from: String, to: String, seconds: u8) -> bo
             null_mut(),
             null_mut(),
             hinstance,
-            state_ptr,
+            state_guard.0.cast::<std::ffi::c_void>(),
         );
         if hwnd.is_null() {
-            state.destroy_fonts();
             return false;
         }
+        let _hwnd_guard = HwndGuard(hwnd);
         // Sync to the target monitor's per-monitor DPI when it differs from primary.
         let win_dpi = GetDpiForWindow(hwnd);
         if win_dpi >= 96 && win_dpi != dpi as u32 {
-            state.scale = win_dpi as f32 / 96.0;
-            state.destroy_fonts();
-            state.create_fonts();
+            {
+                let mut st = (&*state_guard.0).borrow_mut();
+                st.scale = win_dpi as f32 / 96.0;
+                st.destroy_fonts();
+                st.create_fonts();
+            }
             let Some((sw, sh)) = outer_size(win_dpi, style, ex_style) else {
-                DestroyWindow(hwnd);
                 return false;
             };
             let sx = area.left + ((area.right - area.left) - sw) / 2;
@@ -787,7 +895,6 @@ pub(super) fn show(parameter: &str, from: String, to: String, seconds: u8) -> bo
                 crate::shell::app_icon(small) as isize,
             );
         }
-        let dark_val: i32 = i32::from(state.palette.is_dark);
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
@@ -808,12 +915,12 @@ pub(super) fn show(parameter: &str, from: String, to: String, seconds: u8) -> bo
         // the deadline between messages even when WM_TIMER is starved.
         let timer = SetTimer(hwnd, TIMER_ID, 100, None);
         if !pump_until(deadline, timer) {
-            if IsWindow(hwnd) != 0 {
-                DestroyWindow(hwnd);
-            }
             return false;
         }
-        state.keep && Instant::now() < state.deadline
+        {
+            let st = (&*state_guard.0).borrow();
+            st.keep && Instant::now() < st.deadline
+        }
     }
 }
 

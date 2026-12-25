@@ -63,9 +63,17 @@ fn log_export_handles_missing_rotated_and_oversized_files() {
 }
 
 pub fn log(m: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let p = dir().join(CURRENT_LOG);
-    if p.metadata().is_ok_and(|v| v.len() > LOG_LIMIT) {
-        let _ = fs::rename(&p, dir().join(PREVIOUS_LOG));
+    if let Ok(meta) = p.metadata()
+        && meta.len() > LOG_LIMIT
+        && fs::rename(&p, dir().join(PREVIOUS_LOG)).is_err()
+        && meta.len() >= LOG_LIMIT * 2 - 4096
+    {
+        // If `previous.log` is transiently locked, avoid growing past the
+        // `runtime_logs` export cap by truncating the active log.
+        let _ = fs::OpenOptions::new().write(true).truncate(true).open(&p);
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(p) {
         let line = format!(
@@ -78,17 +86,42 @@ pub fn log(m: &str) {
     }
 }
 pub(crate) fn save(n: &str, b: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     if n == "state.json" {
         ensure!(b.len() <= 65536);
     }
     let p = dir().join(n);
-    let tmp = p.with_extension("tmp");
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(b)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(tmp, p)?;
-    Ok(())
+    let parent = p.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let stamp = Timestamp::now().as_nanosecond();
+    let tmp = parent.join(format!(".{base}.{}.{stamp}.{seq}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut f = fs::File::create_new(&tmp)?;
+        f.write_all(b)?;
+        f.sync_all()?;
+        drop(f);
+        let mut renamed = fs::rename(&tmp, &p);
+        for _ in 0..5 {
+            let Err(err) = &renamed else {
+                break;
+            };
+            let transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(err.raw_os_error(), Some(5 | 32 | 33));
+            if !transient {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            renamed = fs::rename(&tmp, &p);
+        }
+        renamed?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 // Local metadata stays out of portable backups and incoming Save commands.
 // Files from before versioning agree at revision zero.
@@ -405,11 +438,18 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             if journal.pending() && !read_only {
                 journal.flush();
             }
+            let same_exe = std::env::current_exe().ok().is_some_and(|me| {
+                me == *path
+                    || fs::canonicalize(&me)
+                        .ok()
+                        .zip(fs::canonicalize(path).ok())
+                        .is_some_and(|(a, b)| a == b)
+            });
             if journal.pending() {
                 msg = "自动化记录尚未保存，无法更新".into();
                 Cmd::Get
             } else if !install::active("Updater")
-                || std::env::current_exe().ok().as_ref() != Some(path)
+                || !same_exe
                 || read_only
                 || config_pending
                 || state_failed
@@ -421,7 +461,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             } else if removal.is_some()
                 || job.is_some()
                 || display.view.busy
-                || adapters.writing()
+                || adapters.busy()
                 || !power_worker.idle()
             {
                 msg = install::BUSY.into();
@@ -432,6 +472,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         } else {
             cmd
         };
+        let force_quit = matches!(cmd, Cmd::ForceQuit);
         let cmd = if matches!(cmd, Cmd::Quit) && rate_save.is_some() {
             msg = crate::ipc::RATE_SAVE_BUSY.into();
             Cmd::Get
@@ -441,10 +482,16 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         } else {
             cmd
         };
-        let quit = matches!(cmd, Cmd::Quit);
+        let quit = force_quit || matches!(cmd, Cmd::Quit);
         let invalidate = !matches!(
             cmd,
-            Cmd::Get | Cmd::Show | Cmd::Quit | Cmd::Tick | Cmd::Recheck | Cmd::PowerChange(..)
+            Cmd::Get
+                | Cmd::Show
+                | Cmd::Quit
+                | Cmd::ForceQuit
+                | Cmd::Tick
+                | Cmd::Recheck
+                | Cmd::PowerChange(..)
         );
         let request_geo = matches!(cmd, Cmd::Locate);
         let importing = matches!(cmd, Cmd::Import(_));
@@ -987,8 +1034,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         }
         let mut events = [None; 2];
         let mut conflict = [false; 2];
-        if state.geo && cfg.manual.is_none() {
-            next = next.min(state.attempt.saturating_add(86400))
+        if state.geo && cfg.manual.is_none() && job.is_none() {
+            next = next.min(state.attempt.saturating_add(86400).max(t + 1))
         }
         let mut changed = false;
         let mut theme_request = None;
@@ -1178,7 +1225,9 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         }
         let state_changed = prev.as_ref() != Some(&state);
         if !read_only && state_changed {
-            if save("state.json", &serde_json::to_vec(&state).unwrap()).is_ok()
+            if serde_json::to_vec(&state)
+                .ok()
+                .is_some_and(|bytes| save("state.json", &bytes).is_ok())
                 && (!recovering
                     || fs::remove_file(&recovery).is_ok()
                     || matches!(recovery.try_exists(), Ok(false)))
@@ -1330,6 +1379,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 samples.event("host", 0, Event::HostExit, None)
             }
             log("后台正常退出");
+            crate::mark_host_exiting();
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
                     hwnd as _,

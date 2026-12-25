@@ -44,7 +44,9 @@ fn query(s: &IWbemServices, query: &str) -> Result<BTreeMap<String, IWbemClassOb
     for _ in 0..32 {
         let mut o = [None];
         let mut n = 0;
-        unsafe { rows.Next(1500, &mut o, &mut n).ok()? };
+        let hr = unsafe { rows.Next(1500, &mut o, &mut n) };
+        ensure!(hr.0 != WBEM_S_TIMEDOUT.0, "WMI 查询超时");
+        hr.ok()?;
         let [Some(item)] = o else { break };
         let key = BSTR::try_from(&field(&item, w!("InstanceName"))?)?
             .to_string()
@@ -81,8 +83,15 @@ pub(super) fn panels() -> Result<BTreeMap<String, Panel>> {
         let guard = Rc::new(Apartment);
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)?;
         let empty = BSTR::new();
-        let service =
-            locator.ConnectServer(&"ROOT\\WMI".into(), &empty, &empty, &empty, 0, &empty, None)?;
+        let service = locator.ConnectServer(
+            &"ROOT\\WMI".into(),
+            &empty,
+            &empty,
+            &empty,
+            WBEM_FLAG_CONNECT_USE_MAX_WAIT.0,
+            &empty,
+            None,
+        )?;
         CoSetProxyBlanket(
             &service,
             RPC_C_AUTHN_WINNT,
@@ -168,7 +177,15 @@ impl Panel {
                 ensure!(status == 0);
             }
         }
-        self.read()
+        let mut got = self.read()?;
+        for _ in 0..2 {
+            if got == value {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            got = self.read()?;
+        }
+        Ok(got)
     }
     pub fn read(&self) -> Result<u32> {
         let rows = query(&self.service, READ)?;

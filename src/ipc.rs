@@ -69,6 +69,8 @@ pub enum Cmd {
     Locate,
     Clear,
     Quit,
+    #[serde(skip)]
+    ForceQuit,
     UpdateExit(std::path::PathBuf),
     Tick,
     #[serde(skip)]
@@ -345,6 +347,44 @@ fn pack_view(mut view: View) -> Result<Vec<u8>> {
         view.adapters.warning = "设备信息超出消息容量，已省略部分外部设备".into();
         frame = encode(&view)?;
     }
+    while frame.len() > 65536 && view.peripherals.pop().is_some() {
+        frame = encode(&view)?;
+    }
+    if frame.len() > 65536 {
+        for group in 0..3 {
+            view.power.originals[group].truncate(8);
+            view.power.status[group].truncate(8);
+        }
+        frame = encode(&view)?;
+    }
+    if frame.len() > 65536 {
+        for monitor in &mut view.display.monitors {
+            monitor.options.clear();
+            truncate_utf8(&mut monitor.label, 48);
+            truncate_utf8(&mut monitor.reason, 64);
+        }
+        for screen in &mut view.power.screens {
+            truncate_utf8(&mut screen.1, 48);
+        }
+        frame = encode(&view)?;
+    }
+    if frame.len() > 65536 {
+        for group in 0..3 {
+            view.power.originals[group].clear();
+            view.power.status[group].clear();
+        }
+        view.power.screens.clear();
+        view.power.incomplete = true;
+        view.power.low_targets.clear();
+        view.power.verified_low.clear();
+        view.display.monitors.clear();
+        view.display.status.clear();
+        truncate_utf8(&mut view.msg, 128);
+        for err in view.errors.iter_mut().flatten() {
+            truncate_utf8(err, 96);
+        }
+        frame = encode(&view)?;
+    }
     Ok(frame)
 }
 fn handle(f: &mut File, tx: &Tx) -> Result<()> {
@@ -431,24 +471,33 @@ pub fn server(tx: Tx) {
     }
     thread::spawn(move || unsafe {
         let mut sd = null_mut();
-        assert_ne!(
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                windows_sys::w!("D:P(A;;GA;;;OW)"),
-                1,
-                &mut sd,
-                null_mut()
-            ),
-            0
-        );
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            windows_sys::w!("D:P(A;;GA;;;OW)"),
+            1,
+            &mut sd,
+            null_mut(),
+        ) == 0
+        {
+            crate::background::log("无法构造命名管道安全描述符，IPC 服务未启动");
+            return;
+        }
         let sa = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as _,
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
+        let mut first = true;
+        let mut first_attempts = 0u8;
+        let mut conflict_logged = false;
         loop {
+            let mode = if first {
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+            } else {
+                PIPE_ACCESS_DUPLEX
+            };
             let h = CreateNamedPipeW(
                 crate::wide(&name()).as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                mode,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 8,
                 65536,
@@ -457,9 +506,25 @@ pub fn server(tx: Tx) {
                 &sa,
             );
             if h == INVALID_HANDLE_VALUE {
+                let err = GetLastError();
+                if first && err == ERROR_ACCESS_DENIED {
+                    if !conflict_logged {
+                        crate::background::log("命名管道首实例被占用，等待重试");
+                        conflict_logged = true;
+                    }
+                    first_attempts = first_attempts.saturating_add(1);
+                    if first_attempts >= 20 {
+                        // A lingering client handle from a prior restart can keep the
+                        // kernel pipe object alive briefly; stop requiring first-instance
+                        // after 2s so IPC never wedges permanently.
+                        crate::background::log("命名管道首实例等待超时，改以普通模式继续监听");
+                        first = false;
+                    }
+                }
                 thread::sleep(Duration::from_millis(100));
                 continue;
             }
+            first = false;
             let mut f = File::from_raw_handle(h);
             if ConnectNamedPipe(h, null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED {
                 let t = tx.clone();
@@ -522,6 +587,38 @@ mod tests {
         assert_eq!(
             decoded.receipt.as_ref().map(|r| r.message.as_str()),
             Some("已保存")
+        );
+    }
+
+    #[test]
+    fn pack_view_guarantees_pipe_budget_with_many_monitors_and_peripherals() {
+        let mut view = View {
+            config_revision: 42,
+            receipt: Some(Receipt {
+                id: [7, 8],
+                message: "完成".into(),
+            }),
+            ..Default::default()
+        };
+        for i in 0..64 {
+            view.display.monitors.push(crate::refresh::Monitor {
+                key: format!("mon-{i:016x}-3840x2160-1"),
+                label: format!("超长显示器型号名称-{i}-{}", "X".repeat(80)),
+                mhz: 60_000,
+                options: (0..64).map(|n| 60_000 + n * 1000).collect(),
+                reason: "示例说明".repeat(20),
+                ..Default::default()
+            });
+            view.peripherals.push(Default::default());
+        }
+        assert!(encode(&view).unwrap().len() > 65536);
+        let frame = pack_view(view).unwrap();
+        assert!(frame.len() <= 65536);
+        let decoded: View = serde_json::from_slice(&frame[4..]).unwrap();
+        assert_eq!(decoded.config_revision, 42);
+        assert_eq!(
+            decoded.receipt.as_ref().map(|r| r.message.as_str()),
+            Some("完成")
         );
     }
 }

@@ -1,7 +1,8 @@
 //! Pure conversions shared by the form, the time picker and paste handling.
 pub fn clock(minutes: i32) -> jiff::civil::Time {
-    jiff::civil::Time::new((minutes / 60) as i8, (minutes % 60) as i8, 0, 0)
-        .expect("validated minutes")
+    let normalized = minutes.rem_euclid(1440);
+    jiff::civil::Time::new((normalized / 60) as i8, (normalized % 60) as i8, 0, 0)
+        .unwrap_or_default()
 }
 pub fn minutes(time: jiff::civil::Time) -> i32 {
     i32::from(time.hour()) * 60 + i32::from(time.minute())

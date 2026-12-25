@@ -590,10 +590,11 @@ impl Panel {
             } else {
                 "暂无可执行事件".into()
             };
+            let mode_label = MODES.get(plan.mode as usize).copied().unwrap_or("未知");
             let mode_badge = if plan.mode == 0 {
-                p.muted_badge(MODES[0])
+                p.muted_badge(mode_label)
             } else {
-                p.badge(p.accent_soft, p.accent, MODES[plan.mode as usize])
+                p.badge(p.accent_soft, p.accent, mode_label)
             };
             let mut card =
                 p.card()
