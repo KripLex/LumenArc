@@ -1,4 +1,6 @@
+param([string]$Binary)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite events
+if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
 # Keep every change in the test host's disposable directory.
 Start-LumenArcHost
 try {
@@ -21,10 +23,10 @@ try {
   if(!(Invoke-LumenArcProbe Check).watching){throw 'Watcher restored'}
   "PASS per-target retry, timestamps, sampling and health"
   # Block a temporary file without touching the real filesystem ACLs.
-  [IO.Directory]::CreateDirectory("$d/state.tmp")|Out-Null
+  [IO.Directory]::CreateDirectory("$d/mock-fail-save-state")|Out-Null
   $v=Invoke-LumenArcProbe Pause
   if(!$v.storage_error){throw 'Missing persistence warning'}
-  [IO.Directory]::Move("$d/state.tmp","$d/mock-blocker")
+  [IO.Directory]::Move("$d/mock-fail-save-state","$d/mock-blocker")
   $v=Invoke-LumenArcProbe Check
   if($v.storage_error -or !(Get-Content "$d/state.json" -Raw|ConvertFrom-Json).paused){throw 'State recovery'}
   $v=Invoke-LumenArcProbe Resume

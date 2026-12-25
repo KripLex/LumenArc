@@ -1,6 +1,6 @@
 //! Only the four vendor collections documented for MX 8.3 and M6 Classic.
 mod bluetooth;
-mod config;
+pub(crate) mod config;
 mod radio;
 use super::*;
 use std::{

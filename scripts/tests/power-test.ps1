@@ -93,7 +93,7 @@ try {
     'PASS activity types, manual brightness hold, stale scan and journal restart'
     # Stored indices already match on retry, but Windows still has to apply them.
     # Block the runtime save as well. Retry intent must survive solely in the backup.
-    $null=New-Item -ItemType Directory -Path "$d/state.tmp"
+    $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-state"
     Write-MockValue activation-fail 1
     foreach ($attempt in 1,2) {
         $null = Invoke-LumenArcProbe @{RestorePower=1}
@@ -105,7 +105,7 @@ try {
         if ($attempt -eq 1) {
             if (!(Invoke-LumenArcProbe Get).storage_error) {throw 'Expected state save failure'}
             Stop-LumenArcHost
-            Rename-Item -LiteralPath "$d/state.tmp" -NewName 'simulated-write-failure'
+            Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'simulated-write-failure'
             Start-LumenArcHost
         }
     }

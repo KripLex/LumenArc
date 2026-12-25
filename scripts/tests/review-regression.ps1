@@ -63,13 +63,13 @@ try {
     if (!$v.state.paused -or $v.peripherals[0].readings[0].rates[0] -ne 1000 -or $v.display.monitors[0].mhz -ne 120000){throw "Unpaused after damage"}
     "Broken state restart: paused=$($v.state.paused) keyboard=$($v.peripherals[0].readings[0].rates[0]) display=$($v.display.monitors[0].mhz) msg=$($v.msg)"
     $null=Invoke-LumenArcProbe @{AutoUpdate=$true}
-    $null=New-Item -ItemType Directory "$d/updates.tmp"
+    $null=New-Item -ItemType Directory "$d/mock-fail-save-updates"
     $null=Invoke-LumenArcProbe CheckUpdate
     Start-Sleep -Milliseconds 200
     $v=Invoke-LumenArcProbe Get
     "Failed update cache write: checked=$($v.updates.checked) persisted=$((Get-Content "$d/updates.json" -Raw|ConvertFrom-Json).checked) storage_error=$($v.storage_error)"
     if (!$v.storage_error -or !$v.updates.storage_error){throw "Missing storage warning"}
-    Rename-Item -LiteralPath "$d/updates.tmp" -NewName "unblocked"
+    Rename-Item -LiteralPath "$d/mock-fail-save-updates" -NewName "unblocked"
     $null=Invoke-LumenArcProbe Resume
     $v=Read-Idle
     if ($v.display.monitors[0].mhz -ne 60000 -or $v.peripherals[0].readings[0].rates[0] -ne 500){throw "Explicit resume failed"}

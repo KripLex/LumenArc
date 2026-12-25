@@ -1,7 +1,8 @@
 #Requires -Version 7
 # File-backed regression tests. Optionally wait for an actual clock boundary.
-param([switch]$WaitForEvent)
+param([string]$Binary,[switch]$WaitForEvent)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite events
+if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
 $root = $d
 function Start-Scenario([string]$Name) {
     $script:d = Join-Path $root $Name
@@ -63,14 +64,14 @@ try {
     $v = Invoke-LumenArcProbe @{Paint=@(2,$false)}
     if (!$v.state.holds[0] -or !$v.state.holds[1]) { throw 'Expected two overrides' }
     $otherEnd = $v.state.holds[1][1]
-    $null = [IO.Directory]::CreateDirectory("$d/state.tmp")
+    $null = [IO.Directory]::CreateDirectory("$d/mock-fail-save-state")
     $v.cfg.plans[0].times = @((($minute+2)%1440), $past)
     $v = Invoke-LumenArcProbe @{Save=$v.cfg}
     if (!$v.storage_error -or $v.msg -notlike '*运行状态写入失败*' -or $v.state.holds[0]) {
         throw 'Missing partial persistence warning'
     }
     Stop-LumenArcHost
-    [IO.Directory]::Move("$d/state.tmp", "$d/unblocked")
+    [IO.Directory]::Move("$d/mock-fail-save-state", "$d/unblocked")
     Start-LumenArcHost
     $v = Invoke-LumenArcProbe Get
     if ($v.storage_error -or $v.state.holds[0] -or $v.state.holds[1][1] -ne $otherEnd -or

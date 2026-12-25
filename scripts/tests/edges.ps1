@@ -44,7 +44,7 @@ foreach($scenario in 'late','held','blocked','duplicate','profile') {
             $code=(Get-Content "$demo/adapter.py" -Raw).Replace('        readings = [{}, {}]', '        if Path("switch").exists(): LINK.write_text("receiver"); Path("switch").unlink()' + "`n" + '        readings = [{}, {}]')
             if($scenario -eq 'blocked'){
                 # Fail only the compensating save, after the disable reached disk.
-                $code=$code.Replace('        if Path("switch").exists():', '        if Path("block").exists(): Path("../../peripherals.tmp").mkdir(); Path("block").unlink()' + "`n" + '        if Path("switch").exists(): Path("block").touch();')
+                $code=$code.Replace('        if Path("switch").exists():', '        if Path("block").exists(): Path("../../mock-fail-save-peripherals").mkdir(); Path("block").unlink()' + "`n" + '        if Path("switch").exists(): Path("block").touch();')
             }
             Set-Content "$demo/adapter.py" $code
         }
@@ -74,7 +74,7 @@ foreach($scenario in 'late','held','blocked','duplicate','profile') {
                 $grant=(Get-Content "$d/adapter-access.json" -Raw|ConvertFrom-Json).'demo.dual'
                 if(!$v.storage_error -or !$grant.recovery[0].enabled -or $grant.pending){throw 'F2 compensation not recoverable'}
                 Stop-LumenArcHost
-                Move-Item "$d/peripherals.tmp" "$d/cleared"
+                Move-Item "$d/mock-fail-save-peripherals" "$d/cleared"
                 Move-Item "$demo/link.txt" "$d/old-link"
                 Start-LumenArcHost
                 $v=Wait-ReviewState {param($v,$c) $c.write -and !$c.pending -and $c.status.polling_rate -eq 2000}

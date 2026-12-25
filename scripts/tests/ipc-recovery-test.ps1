@@ -1,6 +1,8 @@
 #Requires -Version 7
 # Exercise scheduler and IPC recovery using the file-backed test host.
+param([string]$Binary)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite events
+if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
 function Wait-LocationIdle {
     for ($i = 0; $i -lt 40; $i++) {
         $v = Invoke-LumenArcProbe Get

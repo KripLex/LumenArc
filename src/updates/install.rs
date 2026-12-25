@@ -381,6 +381,12 @@ fn wait_idle() -> Result<()> {
 // A running Windows executable can remain locked until process exit.
 fn restart(exe: &Path) -> Result<Command> {
     let mut command = Command::new(exe);
+    // A restarted resident process must not keep the updater's handoff pipes open.
+    // Candidate::start explicitly replaces these with its own handshake pipes.
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let me = std::env::current_exe()?;
     command.env("LUMENARC_UPDATE_DIR", me.parent().context("stage")?);
     Ok(command)
@@ -410,7 +416,7 @@ pub fn cleanup() {
             if !stage
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-                || stage.join("restore-failed").exists()
+                || !matches!(stage.join("restore-failed").try_exists(), Ok(false))
             {
                 return;
             }
@@ -578,6 +584,15 @@ impl Registration {
         Ok(())
     }
 }
+#[derive(Debug)]
+struct RollbackIncomplete;
+impl std::fmt::Display for RollbackIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("回滚未完成，请从更新目录中的 backup 恢复")
+    }
+}
+impl std::error::Error for RollbackIncomplete {}
+
 fn transactional(
     stage: &Path,
     app: &Path,
@@ -626,9 +641,10 @@ fn transactional(
         }
         if !restored {
             // Leave the recovery marker and remaining original files in place.
-            bail!("回滚未完成，请从更新目录中的 backup 恢复")
+            return Err(RollbackIncomplete.into());
         }
-        remove_file_retry(&marker)?;
+        // Cleanup is independent from restoring files and registration.
+        let _ = remove_file_retry(&marker);
         return Err(error);
     }
     let _ = remove_file_retry(&marker);
@@ -662,23 +678,14 @@ fn perform(stage: &Path, exe: &Path, plan: &Plan) -> Result<()> {
     ensure!(digest(&stage.join(plan.payload()))? == plan.payload_hash);
     let timeout = Instant::now();
     loop {
-        let last_err = match call(Cmd::UpdateExit(exe.to_owned())) {
-            Ok(view) if view.msg == EXIT_OK => break,
-            Ok(view) => {
-                ensure!(view.msg == BUSY, "后台拒绝退出");
-                None
-            }
-            Err(e) => {
-                if !active("Host") || timeout.elapsed() > Duration::from_secs(45) {
-                    return Err(e);
-                }
-                Some(e)
-            }
-        };
+        // Only an explicit busy response permits another prepare. A transport
+        // timeout may leave an unacknowledged request in the host queue.
+        let view = call(Cmd::UpdateExit(exe.to_owned()))?;
+        if view.msg == EXIT_OK {
+            break;
+        }
+        ensure!(view.msg == BUSY, "后台拒绝退出");
         if timeout.elapsed() > Duration::from_secs(45) {
-            if let Some(e) = last_err {
-                return Err(e);
-            }
             signal("busy")?;
             bail!("后台忙或路径不匹配")
         }
@@ -687,7 +694,7 @@ fn perform(stage: &Path, exe: &Path, plan: &Plan) -> Result<()> {
     // Once the host has accepted shutdown, even a broken UI pipe must
     // follow the same recovery path as a failed installation.
     let result = signal("ready").and_then(|_| apply(stage, exe, plan));
-    let failed = result.is_err() && stage.join("restore-failed").exists();
+    let failed = result.as_ref().is_err_and(|e| e.is::<RollbackIncomplete>());
     let outcome = if failed {
         "回滚未完成，请检查程序目录下的更新备份"
     } else if result.is_err() {
@@ -738,7 +745,9 @@ pub fn worker() -> Result<()> {
         }
         crate::background::log(&format!("更新进程未完成：{e:#}"));
     }
-    if !stage.join("restore-failed").exists() {
+    if !result.as_ref().is_err_and(|e| e.is::<RollbackIncomplete>())
+        && matches!(stage.join("restore-failed").try_exists(), Ok(false))
+    {
         let _ = fs::remove_file(stage.join(plan.payload()));
         for dir in ["backup", "payload"] {
             let path = stage.join(dir);
@@ -853,13 +862,22 @@ mod tests {
             app_hash: hex(&Sha256::digest(b"new")),
             payload_hash: String::new(),
         };
+        let mut lock = None;
         let result = transactional(&stage, &dir, &plan, &stage, || {
+            use std::os::windows::fs::OpenOptionsExt;
+            lock = Some(
+                File::options()
+                    .read(true)
+                    .share_mode(1)
+                    .open(stage.join("restore-failed"))?,
+            );
             assert_eq!(fs::read(&old).unwrap(), b"new");
             bail!("failed startup")
         });
         assert_eq!(result.unwrap_err().to_string(), "failed startup");
         assert_eq!(fs::read(old).unwrap(), b"old");
-        assert!(!stage.join("restore-failed").exists());
+        assert!(stage.join("restore-failed").exists());
+        drop(lock);
         fs::remove_dir_all(dir).unwrap();
     }
 }

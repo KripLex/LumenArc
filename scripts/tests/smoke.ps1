@@ -1,5 +1,6 @@
-param([int]$IdleSeconds=5)
+param([string]$Binary,[int]$IdleSeconds=5)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite smoke
+if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
 
 Start-LumenArcHost
 try{

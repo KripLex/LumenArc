@@ -28,7 +28,7 @@ foreach($scenario in 'history') {
         $null=Invoke-LumenArcProbe OpenDashboard
         $v=Wait-ReviewPower {param($r) $r.power.screens.Count -eq 2 -and !$r.display.busy}
         if($scenario -eq 'history'){
-            $null=New-Item -ItemType Directory "$d/activity.tmp"
+            $null=New-Item -ItemType Directory "$d/mock-fail-save-activity"
             "HISTORY actual=$($v.actual[0]) activity_error=$($v.activity_error) storage_error=$($v.storage_error)"
             $tag=([IO.File]::ReadAllText("$d/pipe-name")).Split('.')[-1]
             if(!$tag.StartsWith('test-')){throw 'Unexpected IPC scope'}
@@ -37,7 +37,7 @@ foreach($scenario in 'history') {
                 [IO.File]::WriteAllText("$d/AppsUseLightTheme","0")
                 $v=Invoke-LumenArcProbe @{UpdateExit=$exe}
                 if($v.msg -notlike '*尚未保存*' -or !$v.activity_error -or $hostProcess.HasExited){throw 'R5 lost late event'}
-                Move-Item -LiteralPath "$d/activity.tmp" -Destination "$d/cleared"
+                Move-Item -LiteralPath "$d/mock-fail-save-activity" -Destination "$d/cleared"
                 $v=Invoke-LumenArcProbe @{UpdateExit=$exe}
                 if($v.msg -ne '已准备更新' -or !$hostProcess.WaitForExit(5000) -or @(Get-Content "$d/activity.json" -Raw|ConvertFrom-Json).Count -ne 1){throw 'R5 history retry failed'}
                 "LATE_HISTORY msg=$($v.msg) activity_error=$($v.activity_error) actual=$($v.actual[0]) exited=$($hostProcess.WaitForExit(3000)) saved=$(Test-Path "$d/activity.json")"

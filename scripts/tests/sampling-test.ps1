@@ -98,5 +98,16 @@ try {
      $hostSummary.LastThemeSettled60sDelta -ne ($themes[5].handles-$themes[2].handles) -or
      $pairs[3].Event -ne 'theme_settled_60s' -or $pairs[2].Before -ne $themes[2].handles -or
      $pairs[2].Delta -ne ($themes[4].handles-$themes[2].handles)){throw 'Incorrect theme report'}
-  "PASS per-request offline analysis"
+  if($pairs[3].PID -ne $data[0].pid -or $pairs[3].Created100ns -ne $data[0].created_100ns){throw 'Missing process identity'}
+  $data[0].private_ws=2MB
+  $data[1].private_ws=$null
+  $fixture['host.jsonl']=@($data[0],$data[1])
+  $fixture|ConvertTo-Json -Depth 12|Set-Content "$d/memory.json"
+  $mem=& "$PSScriptRoot/../report.ps1" -Path "$d/memory.json" | Where-Object Process -eq 'host'
+  if($mem.PrivateSamples -ne 1 -or $mem.AvgPrivateMiB -ne 2){throw 'Missing private WS counted as zero'}
+  $data[0].private_ws=$null
+  $fixture|ConvertTo-Json -Depth 12|Set-Content "$d/memory.json"
+  $mem=& "$PSScriptRoot/../report.ps1" -Path "$d/memory.json" | Where-Object Process -eq 'host'
+  if($mem.PrivateSamples -ne 0 -or $null -ne $mem.MaxPrivateMiB -or $null -ne $mem.AvgPrivateMiB){throw 'Unknown memory should be blank'}
+  "PASS per-request offline analysis and unavailable memory"
 }finally{try{Stop-LumenArcHost}finally{Restore-LumenArcTestDirectory}}

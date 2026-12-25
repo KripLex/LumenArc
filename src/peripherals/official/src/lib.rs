@@ -169,7 +169,13 @@ fn run(model: usize) -> Result<()> {
                                     latest[slot].rates[slot] = Some(to)
                                 }
                             }
-                            reply(json!({"success":ok,"polling_rate":to}))?;
+                            let mut response = json!({"success":ok,"polling_rate":to});
+                            if hid::config::ARCHIVE_WARNING
+                                .swap(false, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                response["archive_warning"] = json!(true);
+                            }
+                            reply(response)?;
                             break;
                         }
                     }

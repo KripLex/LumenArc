@@ -92,8 +92,22 @@ try{
  $m=Wait-Card demo.mouse {param($c) $c.enabled -and $c.status.polling_rate -eq 250}
  Send-Adapter $m @{Set=500}
  $m=Wait-Card demo.mouse {param($c) !$c.enabled -and $c.status.polling_rate -eq 500}
- Send-Adapter $m ReadOnly
+ # Neither the intent nor the main grant store can be updated. Refuse a
+ # normal quit rather than silently restoring the old write grant on restart.
+ $null=New-Item -ItemType Directory "$d/mock-fail-save-adapter-restriction","$d/mock-fail-save-adapter-access"
+ try {
+    $reply=Invoke-LumenArcProbe @{Adapter=@($m.hash,'ReadOnly')}
+    if(!$reply.storage_error -or $reply.msg -notlike '*重启可能恢复*'){throw 'Missing read-only warning'}
+    $refused=Invoke-LumenArcProbe Quit
+    if($hostProcess.HasExited -or $refused.msg -notlike '*重试退出*'){throw 'Unsafe quit accepted'}
+ }finally{
+    Rename-Item -LiteralPath "$d/mock-fail-save-adapter-restriction" -NewName 'journal-enabled'
+    Rename-Item -LiteralPath "$d/mock-fail-save-adapter-access" -NewName 'access-enabled'
+ }
+ Stop-LumenArcHost
+ Start-LumenArcHost
  $m=Wait-Card demo.mouse {param($c) !$c.write -and $c.trusted}
+ 'PASS blocked read-only persistence refuses unsafe quit and retries after unlock'
  'PASS persistent grants, pause, resume, schedule, manual override and read-only mode'
  Add-Content $manifest '# changed'
  Refresh-Adapters
@@ -101,8 +115,18 @@ try{
  if(!(Invoke-LumenArcProbe @{Adapter=@($m.hash,'Run')}).msg){throw 'Stale grant'}
  Send-Adapter $changed Run
  $changed=Wait-Card demo.mouse {param($c) $c.trusted -and !$c.write}
- Send-Adapter $changed Revoke
- $null=Wait-Card demo.mouse {param($c) !$c.trusted}
+ Send-Adapter $changed AllowWrite
+ $changed=Wait-Card demo.mouse {param($c) $c.write}
+ $lock=[IO.File]::OpenRead("$d/adapter-access.json")
+ try {
+    $reply=Invoke-LumenArcProbe @{Adapter=@($changed.hash,'Revoke')}
+    if(!$reply.storage_error -or !(Test-Path "$d/adapter-restriction.json")){throw 'Missing durable revocation'}
+    Stop-LumenArcHost
+ }finally{$lock.Dispose()}
+ Start-LumenArcHost
+ $null=Wait-Card demo.mouse {param($c) !$c.trusted -and !$c.write}
+ if((Test-Path "$d/adapter-restriction.json") -or (Invoke-LumenArcProbe Get).storage_error){throw 'Revocation recovery incomplete'}
+ 'PASS revocation survives locked grant store and restart'
  (Get-Item $feed).LastWriteTimeUtc=[datetime]::UtcNow.AddMinutes(-10)
  Refresh-Adapters
  $null=Wait-Card demo.file {param($c) $c.error -like '*过期*' -and !$c.status}

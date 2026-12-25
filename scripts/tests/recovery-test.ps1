@@ -17,7 +17,7 @@ try {
     $current = (Get-FileHash "$d/config.toml").Hash
     foreach ($case in 'create','replace') {
         if ($case -eq 'create') {
-            $null = [IO.Directory]::CreateDirectory("$d/config.tmp")
+            $null = [IO.Directory]::CreateDirectory("$d/mock-fail-save-config")
         } else {
             $lock = [IO.File]::Open("$d/config.toml", 'Open', 'Read', 'Read')
         }
@@ -25,7 +25,7 @@ try {
             $v.cfg.appearance = 0
             $v = Invoke-LumenArcProbe @{Import=$v.cfg}
         } finally {
-            if ($case -eq 'create') { [IO.Directory]::Move("$d/config.tmp","$d/unblocked") }
+            if ($case -eq 'create') { [IO.Directory]::Move("$d/mock-fail-save-config","$d/unblocked") }
             else { $lock.Dispose() }
         }
         if ($v.msg -notlike '*失败*' -or $v.cfg.appearance -ne 2 -or

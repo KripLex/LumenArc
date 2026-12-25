@@ -32,14 +32,14 @@ try {
     $cfg.power.enabled[0]=$true
     $cfg.power.brightness=@(80,80,80,80)
     Set-TestData mock-offline 1
-    $null=New-Item -ItemType Directory -Path "$d/power-guard.tmp"
+    $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-power-guard"
     $null=Invoke-LumenArcProbe @{Save=$cfg}
     $null=Wait-PowerState {param($v) $v.power.faults[0] -and ($v.power.status[0] -join '') -match '备份失败'} 'guard failure'
     if ((Test-Path "$d/mock-screen-in") -or !(Get-Originals).'screen-in'.provisional) {throw 'Failed capture committed'}
     $cfg.power.enabled[0]=$false
     $null=Invoke-LumenArcProbe @{Save=$cfg}
     Stop-LumenArcHost
-    Rename-Item -LiteralPath "$d/power-guard.tmp" -NewName 'unblocked'
+    Rename-Item -LiteralPath "$d/mock-fail-save-power-guard" -NewName 'unblocked'
     Set-TestData mock-screen-in 55
     Start-LumenArcHost
     if ((Read-CurrentPower).power.originals[0].Count) {throw 'Staged record was promoted'}
@@ -133,7 +133,7 @@ try {
     foreach ($i in 1,2) { $cfg.power.seconds[$i]=@(900,900,900,900) }
     $null=Invoke-LumenArcProbe @{Save=$cfg}
     $null=Wait-PowerState {param($v) $v.state.power.seen.$key.actual -eq 300} 'old target'
-    $null=New-Item -ItemType Directory -Path "$d/state.tmp"
+    $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-state"
     Set-TestData mock-activation-fail 1
     $cfg.power.seconds[0]=@(600,600,900,900)
     $null=Invoke-LumenArcProbe @{Save=$cfg}
@@ -142,7 +142,7 @@ try {
     $v=Read-CurrentPower
     if (!$v.state.power.seen.$key.held -or (Get-Originals).$key.checkpoint.actual -ne 720) {throw 'Missing manual checkpoint'}
     Stop-LumenArcHost
-    Rename-Item -LiteralPath "$d/state.tmp" -NewName 'unblocked'
+    Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'unblocked'
     Set-TestData mock-activation-fail 0
     Start-LumenArcHost
     $v=Read-CurrentPower
@@ -172,11 +172,11 @@ try {
                 $stamp=(Get-Item -LiteralPath "$d/state.json").LastWriteTimeUtc
                 foreach ($i in 1..8) { $null=Read-CurrentPower }
                 if ((Get-Item -LiteralPath "$d/state.json").LastWriteTimeUtc -ne $stamp) {throw 'Repeated AC rewrote state'}
-                $null=New-Item -ItemType Directory -Path "$d/state.tmp"
+                $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-state"
             } finally { $guard.Dispose() }
             $null=Read-CurrentPower
         } else {
-            $null=New-Item -ItemType Directory -Path "$d/state.tmp"
+            $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-state"
         }
         Set-TestData mock-ac 0
         $null=Read-CurrentPower
@@ -190,7 +190,7 @@ try {
         if (!(Get-TestData state.json | ConvertFrom-Json).power.ac -or $cp.ac -or !$cp.held -or $cp.actual -ne 720) {throw 'Expected stale AC snapshot and newer DC checkpoint'}
         Stop-LumenArcHost
         if ($scenario -ne 'persistent') {
-            Rename-Item -LiteralPath "$d/state.tmp" -NewName 'unblocked'
+            Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'unblocked'
         }
         Set-TestData mock-activation-fail 0
         if ($blocked) {
@@ -206,7 +206,7 @@ try {
         if ($scenario -eq 'persistent') {
             if (!$v.storage_error) {throw 'Expected continued state failure'}
             Stop-LumenArcHost
-            Rename-Item -LiteralPath "$d/state.tmp" -NewName 'unblocked'
+            Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'unblocked'
             Start-LumenArcHost
             $v=Read-CurrentPower
             if ($v.storage_error -or $v.state.power.supply_epoch -ne $cp.supply_epoch -or !$v.state.power.seen.$dc.held -or (Get-TestData "mock-$dc") -ne '720') {throw 'Third start replayed stale AC'}
@@ -361,14 +361,14 @@ try {
         $null=Read-CurrentPower
         $old=(Get-Originals).$key
         if (!$old.applied -or !$old.checkpoint.held -or !$old.checkpoint.ac) {throw 'Missing AC hold'}
-        $null=New-Item -ItemType Directory -Path "$d/power-originals.tmp"
+        $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-power-originals"
         if ($reset -eq 'resume') { $null=Invoke-LumenArcProbe Resume }
         else { Set-TestData mock-ac 0 }
         $v=Read-CurrentPower
         $disk=(Get-TestData state.json | ConvertFrom-Json).power
         if (!$v.power.faults[1] -or $disk.ac -ne ($reset -eq 'resume') -or $disk.supply_epoch -le $old.checkpoint.supply_epoch) {throw 'Missing persisted supply change'}
         Stop-LumenArcHost
-        Rename-Item -LiteralPath "$d/power-originals.tmp" -NewName 'unblocked'
+        Rename-Item -LiteralPath "$d/mock-fail-save-power-originals" -NewName 'unblocked'
         Set-TestData mock-ac 1
         Start-LumenArcHost
         $v=Read-CurrentPower
@@ -380,7 +380,7 @@ try {
     Start-PowerCase 'automatic-scan'
     $cfg=(Invoke-LumenArcProbe Get).cfg
     $cfg.power.enabled[0]=$true
-    $null=New-Item -ItemType Directory -Path "$d/config.tmp"
+    $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-config"
     $failed=Invoke-LumenArcProbe @{Save=$cfg}
     if ($failed.msg -notmatch '保存失败' -or !$failed.receipt) {throw 'Missing initial failure'}
     $null=Invoke-LumenArcProbe EnsurePowerScan
@@ -421,13 +421,13 @@ try {
     Set-TestData mock-offline 1
     $v=Read-CurrentPower
     if (!$v.state.power.seen.'screen-out'.held -or !$v.state.power.seen.'screen-out'.offline) {throw 'Missing hold'}
-    $null=New-Item -ItemType Directory -Path "$d/state.tmp"
+    $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-state"
     $cfg.power.screens.Remove('screen-out')
     $cfg.power.unified=$true
     $null=Invoke-LumenArcProbe @{SaveScreens=@($cfg,$v.power.discovery)}
     $null=Wait-PowerState {param($v) $v.storage_error -and !$v.state.power.seen.'screen-out'} 'stale history'
     Stop-LumenArcHost
-    Rename-Item -LiteralPath "$d/state.tmp" -NewName 'unblocked'
+    Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'unblocked'
     Set-TestData mock-screen-out 70
     Set-TestData mock-offline 0
     Start-LumenArcHost
@@ -445,10 +445,10 @@ try {
     $cfg.power.enabled[0]=$true
     $cfg.power.unified=$false
     $cfg.power.screens=@{'screen-in'=@(35,35,35,35);'screen-out'=@(33,25,22,15)}
-    $null=New-Item -ItemType Directory -Path "$d/power-originals.tmp"
+    $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-power-originals"
     $null=Invoke-LumenArcProbe @{Save=$cfg}
     $v=Wait-PowerState {param($v) $v.power.faults[0]} 'write blocked'
-    Rename-Item -LiteralPath "$d/power-originals.tmp" -NewName 'unblocked'
+    Rename-Item -LiteralPath "$d/mock-fail-save-power-originals" -NewName 'unblocked'
     $cfg.power.enabled[0]=$false
     $cfg.power.screens.Remove('screen-out')
     $saved=Invoke-LumenArcProbe @{SaveScreens=@($cfg,$v.power.discovery)}
@@ -633,7 +633,7 @@ try {
         Set-TestData mock-offline 1
         $v=Read-CurrentPower
         if (!$v.state.power.seen.'screen-out'.held -or !$v.state.power.seen.'screen-out'.offline) {throw 'Missing offline hold'}
-        if ($blocked) { $null=New-Item -ItemType Directory -Path "$d/state.tmp" }
+        if ($blocked) { $null=New-Item -ItemType Directory -Path "$d/mock-fail-save-state" }
         $cfg.power.screens.Remove('screen-out')
         $null=Invoke-LumenArcProbe @{SaveScreens=@($cfg,$v.power.discovery)}
         $null=Wait-PowerState {param($v) !$v.state.power.seen.'screen-out' -and $v.storage_error -eq $blocked} 'removed profile'
@@ -645,7 +645,7 @@ try {
         $null=Invoke-LumenArcProbe @{SaveScreens=@($cfg,$v.power.discovery)}
         $null=Wait-PowerState {param($v) $v.state.power.seen.'screen-out'.actual -eq 63} 'new profile'
         Stop-LumenArcHost
-        if ($blocked) { Rename-Item -LiteralPath "$d/state.tmp" -NewName 'unblocked' }
+        if ($blocked) { Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'unblocked' }
         Start-LumenArcHost
         $v=Read-CurrentPower
         if (($v.cfg.power.screens.'screen-out' -join ',') -ne '63,48,42,27' -or $v.state.power.seen.'screen-out'.held -or

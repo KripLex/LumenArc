@@ -42,7 +42,7 @@ foreach ($scenario in 'low-control','low-io','cancel','supply','fresh','multi','
         Write-Fixture mock-peripherals 1
         if ($scenario -like 'low-*') {
             Write-Fixture 'safety.json' '{"seconds":10,"confirm_low":true,"verified_only":false}'
-            if ($scenario -eq 'low-io') {$null=New-Item -ItemType Directory "$d/brightness-verified.tmp"}
+            if ($scenario -eq 'low-io') {$null=New-Item -ItemType Directory "$d/mock-fail-save-brightness-verified"}
         }
         Start-LumenArcHost
         $v=Invoke-LumenArcProbe Get
@@ -214,7 +214,7 @@ foreach ($scenario in 'low-control','low-io','cancel','supply','fresh','multi','
                 $rule=@{plan=@{mode=1;times=@(420,1140);offsets=@(0,0)};rates=@(@(120000,120000),@(120000,120000))}
                 $v=Get-DisplayResult @{Save=@('mock-0',$rule)}
                 if ($v.display.monitors[0].rule.plan.mode -ne 1) {throw 'Plan not saved'}
-                $null=New-Item -ItemType Directory "$d/refresh.tmp"
+                $null=New-Item -ItemType Directory "$d/mock-fail-save-refresh"
                 $v=Get-DisplayResult @{Forget='mock-0'}
                 $v=Invoke-LumenArcProbe Check
                 $m=$v.display.monitors[0]

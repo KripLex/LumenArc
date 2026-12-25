@@ -1340,7 +1340,9 @@ impl Panel {
                         if quit
                             && !matches!(
                                 s.v.msg.as_str(),
-                                "外部设备写入中，请稍后退出" | crate::ipc::RATE_SAVE_BUSY
+                                "外部设备写入中，请稍后退出"
+                                    | crate::ipc::RATE_SAVE_BUSY
+                                    | crate::ipc::RESTRICTION_BUSY
                             )
                         {
                             cx.quit()

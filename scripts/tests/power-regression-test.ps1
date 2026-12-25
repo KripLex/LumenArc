@@ -73,12 +73,12 @@ try {
     $null = Wait-Result {param($r) $r.state.power.seen.$key.actual -eq 300} 'activation setup'
     Set-MockData "mock-$key" 600
     if (!(Invoke-Rescan).state.power.seen.$key.held) {throw 'No hold'}
-    $null = New-Item -ItemType Directory -Path "$d/state.tmp"
+    $null = New-Item -ItemType Directory -Path "$d/mock-fail-save-state"
     Set-MockData mock-activation-fail 1
     $null = Invoke-LumenArcProbe Resume
     $null = Wait-Result {param($r) $r.power.faults[1] -and $r.storage_error -and !(Read-Snapshot).$key.applied} 'combined failure'
     Stop-LumenArcHost
-    Rename-Item -LiteralPath "$d/state.tmp" -NewName 'unblocked'
+    Rename-Item -LiteralPath "$d/mock-fail-save-state" -NewName 'unblocked'
     Start-LumenArcHost
     $v = Invoke-Rescan
     if (!$v.power.faults[1] -or $v.state.power.seen.$key.held -or (Read-Snapshot).$key.applied) {throw 'Stale hold masked failure'}

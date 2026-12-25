@@ -16,8 +16,8 @@ function Assert-BackupWrites($Name,$ExpectedOriginals,$ExpectedGuard) {
     # The worker's last result is already visible. Allow watcher events to arrive.
     Start-Sleep -Milliseconds 250
     $events=@(Get-Event -SourceIdentifier $source -ErrorAction SilentlyContinue)
-    $originals=@($events|Where-Object {$_.SourceEventArgs.Name -eq 'power-originals.tmp'}).Count
-    $guard=@($events|Where-Object {$_.SourceEventArgs.Name -eq 'power-guard.tmp'}).Count
+    $originals=@($events|Where-Object {$_.SourceEventArgs.Name -like '.power-originals.json.*.tmp'}).Count
+    $guard=@($events|Where-Object {$_.SourceEventArgs.Name -like '.power-guard.json.*.tmp'}).Count
     foreach ($entry in $events) { Remove-Event -EventIdentifier $entry.EventIdentifier }
     "$Name originals=$originals guard=$guard total=$($originals+$guard)"
     if ($originals -ne $ExpectedOriginals -or $guard -ne $ExpectedGuard) {
@@ -39,7 +39,7 @@ try {
     $cfg.power.brightness=@(80,80,45,45)
     $cfg.power.modes=@('Performance','Performance','Efficiency','Efficiency')
     foreach ($i in 0..2) { $cfg.power.seconds[$i]=@(300,300,300,300) }
-    $watch=[IO.FileSystemWatcher]::new($d,'power-*.tmp')
+    $watch=[IO.FileSystemWatcher]::new($d,'.power-*.json.*.tmp')
     $null=Register-ObjectEvent -InputObject $watch -EventName Created -SourceIdentifier $source
     $watch.EnableRaisingEvents=$true
     $null=Invoke-LumenArcProbe @{Save=$cfg}

@@ -59,7 +59,7 @@ pub enum Event {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Summary {
     pub handles: u32,
-    pub private_ws: usize,
+    pub private_ws: Option<usize>,
     pub threads: Option<u32>,
     pub user: Option<u32>,
     pub gdi: Option<u32>,
@@ -80,7 +80,7 @@ pub struct Sample {
     created_100ns: u64,
     cpu_100ns: u64,
     handles: u32,
-    private_ws: usize,
+    private_ws: Option<usize>,
     commit: usize,
     total_ws: usize,
     page: u8,
@@ -111,7 +111,7 @@ fn measure(page: u8, event: Event, request: Option<u64>) -> io::Result<Sample> {
         let (private_ws, commit, total_ws) =
             if K32GetProcessMemoryInfo(h, (&raw mut mem).cast(), mem.cb) != 0 {
                 (
-                    mem.PrivateWorkingSetSize,
+                    Some(mem.PrivateWorkingSetSize),
                     mem.PrivateUsage,
                     mem.WorkingSetSize,
                 )
@@ -123,7 +123,7 @@ fn measure(page: u8, event: Event, request: Option<u64>) -> io::Result<Sample> {
                 if K32GetProcessMemoryInfo(h, (&raw mut legacy).cast(), legacy.cb) == 0 {
                     return Err(io::Error::last_os_error());
                 }
-                (0, legacy.PrivateUsage, legacy.WorkingSetSize)
+                (None, legacy.PrivateUsage, legacy.WorkingSetSize)
             };
         let at_ms = jiff::Timestamp::now().as_millisecond();
         Ok(Sample {

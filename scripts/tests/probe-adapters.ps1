@@ -97,14 +97,14 @@ foreach($scenario in 'stale','defer','grant','revoke','readonly') {
             {$_ -in 'revoke','readonly'} {
                 Enable-ReviewRule 2000
                 $null=Wait-ReviewState {param($v,$c) !$c.pending -and $c.status.polling_rate -eq 2000}
-                $null=New-Item -ItemType Directory "$d/peripherals.tmp"
+                $null=New-Item -ItemType Directory "$d/mock-fail-save-peripherals"
                 $op=if($scenario -eq 'revoke'){'Revoke'}else{'ReadOnly'}
                 $reply=Invoke-LumenArcProbe @{Adapter=@($fingerprint,$op)}
                 $saved=Get-Content "$d/adapter-access.json" -Raw | ConvertFrom-Json
                 $card=$reply.adapters.cards[2]
                 if($card.write -or $card.enabled -or $reply.peripherals[2].armed -or $saved.'demo.dual'.write -or
                    $card.trusted -ne ($op -eq 'ReadOnly') -or $reply.msg -notmatch '已撤销|已改为只读' -or $reply.msg -notlike '*未保存*'){throw "R8 misleading $op"}
-                Move-Item -LiteralPath "$d/peripherals.tmp" -Destination "$d/cleared"
+                Move-Item -LiteralPath "$d/mock-fail-save-peripherals" -Destination "$d/cleared"
                 $null=Wait-ReviewState {param($v,$c)
                     $slots=(Get-Content "$d/peripherals.json" -Raw|ConvertFrom-Json).profiles.'demo.dual'
                     $slots.Count -eq 2 -and !$slots[0].enabled -and !$slots[1].enabled

@@ -193,25 +193,71 @@ pub(super) fn apply(
     }
     ensure!(current == desired, "回读不匹配，保留备份");
     sent?;
-    let mut renamed = std::fs::rename(&pending, &last);
-    for _ in 0..15 {
-        if renamed.is_ok() {
-            break;
-        }
-        delay(100);
-        renamed = std::fs::rename(&pending, &last);
-    }
-    if renamed.is_err() {
-        // Hardware write and readback already matched; never leave the pending
-        // journal behind solely because `last-{i}.bin` was transiently locked.
-        let _ = std::fs::remove_file(&pending);
+    if archive_snapshot(&pending, &last, i).is_err() {
+        // Hardware already matched. Preserve pending to block further writes.
+        ARCHIVE_WARNING.store(true, std::sync::atomic::Ordering::Release);
     }
     Ok(true)
+}
+
+pub(crate) static ARCHIVE_WARNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn archive_snapshot(
+    pending: &std::path::Path,
+    last: &std::path::Path,
+    i: usize,
+) -> std::io::Result<()> {
+    for attempt in 0..=15 {
+        if attempt != 0 {
+            delay(100);
+        }
+        if std::fs::rename(pending, last).is_ok() {
+            return Ok(());
+        }
+    }
+    let recovery = pending.with_file_name(format!(
+        "recovery-{i}-{}-{}.bin",
+        std::process::id(),
+        jiff::Timestamp::now().as_nanosecond()
+    ));
+    std::fs::rename(pending, recovery)?;
+    ARCHIVE_WARNING.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn locked_archive_keeps_new_backup() {
+        use std::{fs, os::windows::fs::OpenOptionsExt};
+        let dir = std::env::temp_dir().join(format!(
+            "archive-test-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let pending = dir.join("pending-2.bin");
+        let last = dir.join("last-2.bin");
+        fs::write(&pending, b"recent").unwrap();
+        fs::write(&last, b"old").unwrap();
+        let guard = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&last)
+            .unwrap();
+        archive_snapshot(&pending, &last, 2).unwrap();
+        assert_eq!(fs::read(&last).unwrap(), b"old");
+        let recovered = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.file_name().to_string_lossy().starts_with("recovery-2-"))
+            .unwrap();
+        assert_eq!(fs::read(recovered.path()).unwrap(), b"recent");
+        drop(guard);
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     #[ignore = "Read-only MX 8.3 USB backup"]
     fn mx_usb_backup() -> Result<()> {

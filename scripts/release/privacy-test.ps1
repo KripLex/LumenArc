@@ -4,7 +4,7 @@
 param([string]$Binary, [string[]]$Archive, [string]$Ref)
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
-$blocked='(?i)(^|/)(\.git|\.cargo-home|\.codex|\.idea|\.vs(code)?|target|dist|\.env(?!\.example$)(\..*)?|config\.toml|state\.json|activity\.json|peripherals\.json|adapter-access\.json|devices|official-adapters|refresh\.json|brightness-verified\.json|safety\.json|updates\.json|update-result\.txt|\.lumenarc-update-[^/]*|recovery\.pause|peripheral-backups|power-originals\.json|power-guard\.json|power-restore-\d+\.pending|before-import.*\.toml|probe\.json|config\.backup-.*|.*\.broken-\d+|LumenArc-(diagnostics|backup).*|.*\.(log|jsonl|pdb|dmp|pem|key|pfx|p12|bundle))($|/)'
+$blocked='(?i)(^|/)(\.git|\.cargo-home|\.codex|\.idea|\.vs(code)?|target|dist|\.env(?!\.example$)(\..*)?|config\.toml|state\.json|activity\.json|peripherals\.json|adapter-access\.json|adapter-restriction\.json|devices|official-adapters|refresh\.json|brightness-verified\.json|safety\.json|updates\.json|update-result\.txt|\.lumenarc-update-[^/]*|recovery\.pause|peripheral-backups|power-originals\.json|power-guard\.json|power-restore-\d+\.pending|before-import.*\.toml|probe\.json|config\.backup-.*|.*\.broken-\d+|LumenArc-(diagnostics|backup).*|.*\.(log|jsonl|pdb|dmp|pem|key|pfx|p12|bundle))($|/)'
 function Test-LumenData([byte[]]$Bytes,[string]$Label,[bool]$IsText) {
     $text=[Text.Encoding]::UTF8.GetString($Bytes)
     foreach($value in @($root,$env:USERPROFILE,$env:COMPUTERNAME,$env:CARGO_HOME,$env:CARGO_TARGET_DIR)) {

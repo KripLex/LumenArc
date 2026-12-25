@@ -50,6 +50,7 @@ fn restore_if_unchanged(current: &mut Snapshot, prior: Snapshot) -> bool {
     true
 }
 
+const RESTRICTION: &str = "adapter-restriction.json";
 const ACCESS: &str = "adapter-access.json";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
@@ -144,6 +145,7 @@ pub struct Manager {
     warning: String,
     storage_error: bool,
     storage_corrupt: bool,
+    restriction: Option<(String, bool)>,
     save_retry_at: i64,
     pub engine: Scheduler,
 }
@@ -169,6 +171,7 @@ impl Manager {
             entries: Vec::new(),
             storage_error: loaded.is_none(),
             storage_corrupt: loaded.is_none(),
+            restriction: None,
             save_retry_at: 0,
             grants: loaded.unwrap_or_default(),
             scanning: false,
@@ -176,7 +179,32 @@ impl Manager {
             warning: String::new(),
             engine,
         };
-        if !m.engine.unreadable {
+        // Replay reductions before registering any program. Never reconstruct a grant.
+        match fs::File::open(crate::dir().join(RESTRICTION)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            file => match file
+                .ok()
+                .and_then(|f| manifest::bytes(&f, 65536).ok())
+                .and_then(|b| serde_json::from_slice::<(String, bool)>(&b).ok())
+            {
+                Some((id, revoke)) if !m.storage_corrupt => {
+                    if revoke {
+                        m.grants.remove(&id);
+                    } else if let Some(g) = m.grants.get_mut(&id) {
+                        g.write = false;
+                        g.enabled = false;
+                        g.recovery = None;
+                    }
+                    m.restriction = Some((id, revoke));
+                    let _ = m.save();
+                }
+                _ => {
+                    m.storage_corrupt = true;
+                    m.storage_error = true;
+                }
+            },
+        }
+        if !m.engine.unreadable && !m.storage_corrupt {
             let mut restored = false;
             for (id, grant) in &m.grants {
                 if grant.write
@@ -311,26 +339,42 @@ impl Manager {
         }
     }
     fn save_grants(&mut self, grants: &BTreeMap<String, Grant>) -> Result<()> {
+        ensure!(!self.storage_corrupt, "授权记录不可读");
         let data = serde_json::to_vec(grants)?;
         if data.len() > 65536 || crate::background::save(ACCESS, &data).is_err() {
             self.storage_error = true;
             self.save_retry_at = jiff::Timestamp::now().as_second().saturating_add(30);
             bail!("适配器授权记录保存失败")
         }
+        if self.restriction.is_some() {
+            if let Err(e) = fs::remove_file(crate::dir().join(RESTRICTION))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                self.storage_error = true;
+                self.save_retry_at = jiff::Timestamp::now().as_second() + 30;
+                bail!("授权已收紧，待清理撤权记录")
+            }
+            self.restriction = None;
+        }
         self.storage_error = false;
         self.save_retry_at = 0;
         Ok(())
     }
     fn save(&mut self) -> Result<()> {
-        let data = serde_json::to_vec(&self.grants)?;
-        if data.len() > 65536 || crate::background::save(ACCESS, &data).is_err() {
-            self.storage_error = true;
-            self.save_retry_at = jiff::Timestamp::now().as_second().saturating_add(30);
-            bail!("适配器授权记录保存失败")
-        }
-        self.storage_error = false;
-        self.save_retry_at = 0;
-        Ok(())
+        self.save_grants(&self.grants.clone())
+    }
+    pub fn storage_error(&self) -> bool {
+        self.storage_error || self.engine.storage_error
+    }
+    pub fn allow_exit(&mut self) -> bool {
+        self.restriction.is_none() || self.save().is_ok() || self.journal_restriction()
+    }
+    // Only one restriction can be outstanding: storage errors disable new grants.
+    fn journal_restriction(&self) -> bool {
+        self.restriction.as_ref().is_some_and(|intent| {
+            serde_json::to_vec(intent)
+                .is_ok_and(|data| crate::background::save(RESTRICTION, &data).is_ok())
+        })
     }
     fn register(&mut self, specs: Vec<Spec>) {
         let old = std::mem::take(&mut self.entries);
@@ -799,7 +843,12 @@ impl Manager {
             self.engine.plans.disable(&self.engine.keys[i]);
             self.engine.storage_error = true;
         }
-        self.save()?;
+        if self.save().is_err() {
+            if self.journal_restriction() {
+                bail!("撤权已记录，授权文件待重试，第三方程序已暂停")
+            }
+            bail!("撤权未能保存，重启可能恢复旧权限，请检查存储后再退出")
+        }
         if self.engine.enrolled[i] {
             self.engine.flush();
             if self.engine.storage_error {
@@ -867,6 +916,10 @@ impl Manager {
         let mut g = self.grants.get(&id).cloned().unwrap_or_default();
         if !matches!(action, Action::Run) {
             ensure!(trusted && g.hash == hash, "请先确认运行权限")
+        }
+        if matches!(action, Action::Revoke | Action::ReadOnly) {
+            self.restriction = Some((id.clone(), matches!(action, Action::Revoke)));
+            let _ = self.journal_restriction();
         }
         match action {
             Action::Run => {

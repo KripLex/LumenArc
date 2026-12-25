@@ -1,4 +1,6 @@
+param([string]$Binary)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite ui
+if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
 Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
 Add-Type -TypeDefinition @"
 using System;

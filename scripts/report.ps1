@@ -52,11 +52,11 @@ foreach($kind in 'host','ui'){
       if($row.event -in 'location_begin','theme_before'){$baselines[$key]=$row;continue}
       $before=$baselines[$key]
       if(!$before){continue}
-      [pscustomobject]@{Request=$row.request;At=Get-SampleTime $row;Event=$row.event
+      [pscustomobject]@{Role=$kind;PID=$row.pid;Created100ns=$row.created_100ns;Request=$row.request;At=Get-SampleTime $row;Event=$row.event
         Before=$before.handles;After=$row.handles;Delta=([long]$row.handles-[long]$before.handles)
         Changes=Get-KindChange $before $row}
     }
-    $ws=$data|Measure-Object private_ws -Maximum -Average
+    $ws=$data|Where-Object {$null -ne $_.private_ws}|Measure-Object private_ws -Maximum -Average
     $counts=$data|Measure-Object handles -Maximum -Minimum
     $periodic=@($data|Where-Object {$_.event -eq 'periodic' -or !$_.event -or $_.event -eq 'legacy'})
     $threadCounts=@($data|ForEach-Object {if($null -ne $_.resources.threads){$_.resources.threads}})
@@ -68,8 +68,9 @@ foreach($kind in 'host','ui'){
       Process=$kind;PID=$first.pid;Version=($first.version -join '.')
       First=Get-SampleTime $first;Last=Get-SampleTime $last
       EndState=$status;Samples=$data.Count;PeriodicSamples=$periodic.Count;ExcludedIntervals=$gaps
-      AvgPrivateMiB=[math]::Round($ws.Average/1MB,2)
-      MaxPrivateMiB=[math]::Round($ws.Maximum/1MB,2)
+      PrivateSamples=$ws.Count
+      AvgPrivateMiB=if($ws.Count){[math]::Round($ws.Average/1MB,2)}
+      MaxPrivateMiB=if($ws.Count){[math]::Round($ws.Maximum/1MB,2)}
       FirstHandles=$first.handles;LastHandles=$last.handles;MaxHandles=$counts.Maximum
       PeriodicHandleDelta=if($periodic.Count -ge 2){[long]$periodic[-1].handles-[long]$periodic[0].handles}
       KindChanges=Get-KindChange $first $last

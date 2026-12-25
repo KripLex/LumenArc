@@ -28,7 +28,7 @@ foreach($scenario in 'cancel') {
         $null=Invoke-LumenArcProbe OpenDashboard
         $v=Wait-ReviewPower {param($r) $r.power.screens.Count -eq 2 -and !$r.display.busy}
         if($scenario -eq 'cancel'){
-            $null=New-Item -ItemType Directory "$d/brightness-verified.tmp"
+            $null=New-Item -ItemType Directory "$d/mock-fail-save-brightness-verified"
             $null=Invoke-LumenArcProbe @{StepBrightness=@('screen-in',$v.power.discovery,$false)}
             $v=Wait-ReviewPower {param($r) ($r.power.status[0] -join '/') -like '*亮度验证失败*'}
             if($v.power.originals[0].Count -or $v.power.brightness[0] -ne 15){throw 'R4 retained backup before start'}

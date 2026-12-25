@@ -153,6 +153,16 @@ fn append_log(folder: &std::path::Path, line: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn save(n: &str, b: &[u8]) -> Result<()> {
+    if sandbox() {
+        let stem = std::path::Path::new(n)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(n);
+        ensure!(
+            !dir().join(format!("mock-fail-save-{stem}")).is_dir(),
+            "模拟保存失败"
+        );
+    }
     if n == "state.json" {
         ensure!(b.len() <= 65536);
     }
@@ -525,7 +535,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 || config_pending
                 || state_failed
                 || display.view.storage_error
-                || adapters.engine.storage_error
+                || adapters.storage_error()
             {
                 msg = "无法安全退出更新".into();
                 Cmd::Get
@@ -548,6 +558,9 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             Cmd::Get
         } else if matches!(cmd, Cmd::Quit) && adapters.writing() {
             msg = "外部设备写入中，请稍后退出".into();
+            Cmd::Get
+        } else if matches!(cmd, Cmd::Quit) && !adapters.allow_exit() {
+            msg = crate::ipc::RESTRICTION_BUSY.into();
             Cmd::Get
         } else {
             cmd
@@ -917,6 +930,9 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 state.paused = true;
             }
             Cmd::Quit | Cmd::ForceQuit => {
+                if matches!(cmd, Cmd::ForceQuit) && !adapters.allow_exit() {
+                    log(crate::ipc::RESTRICTION_BUSY);
+                }
                 adapters.engine.cancel_automatic();
                 display.cancel_automatic();
             }
@@ -1355,7 +1371,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             || config_pending
             || read_only
             || display.view.storage_error
-            || adapters.engine.storage_error
+            || adapters.storage_error()
             || updates.storage_error;
         let signals = (
             actual,

@@ -721,9 +721,11 @@ impl Panel {
                                             .text_size(px(15.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.accent))
-                                            .child(format!(
-                                                "{:.2} MiB",
-                                                sample.private_ws as f64 / 1048576.
+                                            .child(sample.private_ws.map_or_else(
+                                                || "暂不可用".to_owned(),
+                                                |bytes| {
+                                                    format!("{:.2} MiB", bytes as f64 / 1048576.)
+                                                },
                                             )),
                                     ),
                             )

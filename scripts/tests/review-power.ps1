@@ -28,7 +28,7 @@ foreach($scenario in 'cancel','low','history') {
         $null=Invoke-LumenArcProbe OpenDashboard
         $v=Wait-ReviewPower {param($r) $r.power.screens.Count -eq 2 -and !$r.display.busy}
         if($scenario -eq 'history'){
-            $null=New-Item -ItemType Directory "$d/activity.tmp"
+            $null=New-Item -ItemType Directory "$d/mock-fail-save-activity"
             $v=Invoke-LumenArcProbe @{Paint=@(0,$false)}
             "HISTORY actual=$($v.actual[0]) activity_error=$($v.activity_error) storage_error=$($v.storage_error)"
             $tag=([IO.File]::ReadAllText("$d/pipe-name")).Split('.')[-1]
@@ -37,7 +37,7 @@ foreach($scenario in 'cancel','low','history') {
             try {
                 $v=Invoke-LumenArcProbe @{UpdateExit=$exe}
                 if($v.msg -notlike '*尚未保存*' -or $hostProcess.HasExited){throw 'Lost history'}
-                Move-Item -LiteralPath "$d/activity.tmp" -Destination "$d/removed-blocker"
+                Move-Item -LiteralPath "$d/mock-fail-save-activity" -Destination "$d/removed-blocker"
                 $v=Invoke-LumenArcProbe @{UpdateExit=$exe}
                 if($v.msg -ne '已准备更新' -or !(Test-Path "$d/activity.json")){throw 'History retry failed'}
                 "HISTORY handoff=$($v.msg) host_exited=$($hostProcess.WaitForExit(3000)) saved=$(Test-Path "$d/activity.json")"

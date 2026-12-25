@@ -3,7 +3,7 @@
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
 $dir=New-Item -ItemType Directory -Path "$root/target/local-files-$([guid]::NewGuid())" -Force
-foreach ($name in 'state.json','refresh.json','safety.json','brightness-verified.json','adapter-access.json','devices/sample/device.toml','official-adapters/mock/adapter.exe','updates.json','update-result.txt','.lumenarc-update-1-2/backup/LumenArc.exe','recovery.pause') {
+foreach ($name in 'state.json','refresh.json','safety.json','brightness-verified.json','adapter-access.json','adapter-restriction.json','devices/sample/device.toml','official-adapters/mock/adapter.exe','updates.json','update-result.txt','.lumenarc-update-1-2/backup/LumenArc.exe','recovery.pause') {
     git -C $root check-ignore --quiet --no-index -- $name
     if ($LASTEXITCODE) {throw "Missing ignore rule for $name"}
     $file=Join-Path $dir ($name.Replace('/','-')+'.zip')

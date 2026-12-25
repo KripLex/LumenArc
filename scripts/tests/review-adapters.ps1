@@ -100,7 +100,7 @@ foreach($scenario in 'binding','storage','defer','scan','rates') {
             'storage' {
                 Enable-ReviewRule 2000
                 $null=Wait-ReviewState {param($v,$c) !$c.pending -and $c.status.polling_rate -eq 2000}
-                $null=New-Item -ItemType Directory "$d/peripherals.tmp"
+                $null=New-Item -ItemType Directory "$d/mock-fail-save-peripherals"
                 $reply=Invoke-LumenArcProbe @{Adapter=@($fingerprint,@{RestoreChecked=@(0,1,2000)})}
                 $reply=Wait-ReviewState {param($v,$c) !$c.pending -and $c.error -like '*保存失败*'}
                 if(!$reply.peripherals[2].armed -or (Get-Content "$demo/simulated-state.json" -Raw|ConvertFrom-Json).rates[0] -ne 2000){throw 'Restore without durable disable'}

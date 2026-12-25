@@ -103,6 +103,8 @@ impl Process {
 #[serde(deny_unknown_fields)]
 struct Ack {
     #[serde(default)]
+    archive_warning: bool,
+    #[serde(default)]
     deferred: bool,
     success: bool,
     polling_rate: Option<u16>,
@@ -351,6 +353,11 @@ impl Call<'_> {
             )?
         };
         let ack: Ack = serde_json::from_slice(&bytes).context("写入响应无效")?;
+        if self.spec.official && ack.archive_warning {
+            crate::background::log(
+                "外设写入已核验，但备份归档异常，请检查 peripheral-backups 中的 recovery 或 pending 文件",
+            );
+        }
         if !ack.success && ack.deferred {
             return Ok(Outcome::Deferred);
         }

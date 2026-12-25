@@ -171,6 +171,7 @@ impl View {
     }
 }
 
+pub const RESTRICTION_BUSY: &str = "撤权未保存，重启可能恢复旧权限，请检查存储后重试退出";
 pub const RATE_SAVE_BUSY: &str = "正在核对刷新率计划，请稍后退出";
 pub fn config_saved(message: &str) -> bool {
     matches!(message, "已保存" | STATE_PENDING) || message.starts_with(BACKUP_FALLBACK)

@@ -125,15 +125,19 @@ try{
     Stop-LumenArcHost
     if((Get-Content "$d/peripheral-backups/last-0.bin" -Raw) -ne 'preserve'){throw 'Backup changed'}
     $file="$d/official-adapters/$($keyboard.folder)/device.toml"
+    $originalHash=(Get-FileHash -LiteralPath $file).Hash
     Add-Content $file '# changed'
+    if((Get-FileHash -LiteralPath $file).Hash -eq $originalHash){throw 'Tamper fixture failed'}
     $null=New-Item -ItemType Directory "$d/devices/impostor"
     Copy-Item "$d/devices/v2-file/status.json" "$d/devices/impostor"
     (Get-Content "$d/devices/v2-file/device.toml" -Raw).Replace('demo.headset',$mx) | Set-Content "$d/devices/impostor/device.toml"
     Start-LumenArcHost
-    $null=Wait-Device $mx {param($c) $c.error -like '*变化*' -and !$c.status}
+    # On restart the host reinstalls official files from its embedded image.
+    $null=Wait-Device $mx {param($c) !$c.error -and $c.status.connected}
+    if((Get-FileHash -LiteralPath $file).Hash -ne $originalHash){throw 'Embedded manifest was not restored'}
     if((Invoke-LumenArcProbe Get).adapters.warning -notlike '*保留*'){throw 'Reserved ID not protected'}
     $null=Wait-Device $m6 {param($c) $c.status.connected}
-    'PASS official tamper rejection, reserved ID, native backup preservation and fault isolation'
+    'PASS official manifest integrity recovery, reserved ID, native backup preservation and fault isolation'
 }finally{
     try{if($hostProcess){Stop-LumenArcHost}}finally{Restore-LumenArcTestDirectory}
 }
