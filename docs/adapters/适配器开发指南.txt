@@ -173,6 +173,11 @@ readings 必须正好两个对象。slot 0 为 USB，slot 1 为接收器或蓝�
   无法写入时检查授权、当前槽位、档位列表、supported、session 和 waiting。
 • 更换目录名、清单、程序入口或解释器后重新刷新并核对授权。DLL 和 Python
   依赖须自行核查。移除时先按需恢复原值，撤销授权，移出子目录，再刷新。
+• 撤销运行权限或改为只读时，宿主会先尝试记录限制，再保存授权表。
+  若提示授权文件待重试，宿主会暂停第三方程序并重试保存。重启时会先
+  处理用户数据目录中的 adapter-restriction.json，请勿删除该文件。
+  若提示撤权未能保存，请检查磁盘空间和目录写入权限，确认保存成功后
+  再退出。强制退出可能导致重启后恢复旧权限。
 
 完整规范和示例源码（联网可选）
 https://github.com/KripLex/LumenArc/blob/main/docs/device-adapter-spec.md

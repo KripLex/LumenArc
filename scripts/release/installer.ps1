@@ -11,6 +11,12 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=(Resolve-Path "$PSScriptRoot/../..").Path
+$tip=git -C $root rev-parse --verify HEAD
+if($LASTEXITCODE){throw 'Build from a Git checkout'}
+. "$PSScriptRoot/build-record.ps1"
+if(!(Test-LumenBuildInputs $root $tip -AdditionalPaths @('LICENSE','NOTICE'))){
+    throw 'Commit application inputs, including the embedded adapter guide, LICENSE and NOTICE, before packaging'
+}
 if (!$Compiler) {
     $Compiler=@("$root/target/inno-tools/compiler/ISCC.exe",
         "$env:LOCALAPPDATA/Programs/Inno Setup 7/ISCC.exe",
@@ -22,10 +28,6 @@ if (!$Compiler) {throw 'Install Inno Setup 7 or pass -Compiler with the path to 
 $Compiler=(Resolve-Path -LiteralPath $Compiler).Path
 $compilerVersion=& $Compiler --version
 if ($LASTEXITCODE -or "$compilerVersion" -notmatch '^7\.') {throw 'Expected Inno Setup 7'}
-$tip=git -C $root rev-parse --verify HEAD
-if($LASTEXITCODE){throw 'Build from a Git checkout'}
-$inputs=git -C $root status --porcelain --untracked-files=all -- src vendor Cargo.toml Cargo.lock build.rs rust-toolchain.toml LICENSE NOTICE
-if($LASTEXITCODE -or $inputs){throw 'Commit application changes first so that the source archive matches the application'}
 $manifest=Get-Content -LiteralPath "$root/Cargo.toml" -Raw
 if($manifest -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"'){throw 'Expected a three-part release version'}
 $version=$Matches[1]
@@ -34,13 +36,12 @@ if (!$Binary) {
     & "$PSScriptRoot/build.ps1" -Offline:$Offline
     $Binary="$target/release/lumenarc.exe"
 }
-. "$PSScriptRoot/build-record.ps1"
-Assert-LumenBuildRecord $root $Binary $tip
-$recordHash=(Get-FileHash -LiteralPath $Binary).Hash
+$record=Assert-LumenBuildRecord $root $Binary $tip
+if($Sha256 -and $Sha256 -ne $record.application){throw 'Unexpected application hash'}
 if (!$Icon) {
     $Icon="$root/dist/LumenArc.ico"
     if (!(Test-Path -LiteralPath $Icon)) {
-        $Icon=(Get-ChildItem -Path "$target/release/build/lumenarc*/**/out/LumenArc.ico","$target/release/build/lumenarc*/out/LumenArc.ico" -File -ErrorAction SilentlyContinue |
+        $Icon=(Get-ChildItem -Path "$target/release/LumenArc.ico","$target/release/build/lumenarc*/**/out/LumenArc.ico","$target/release/build/lumenarc*/out/LumenArc.ico" -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
     }
 }
@@ -50,8 +51,7 @@ $out=(New-Item -ItemType Directory -Path $OutputDirectory).FullName
 $stage=(New-Item -ItemType Directory -Path "$out/stage").FullName
 $exe="$stage/LumenArc.exe"
 Copy-Item -LiteralPath $Binary -Destination $exe
-$actual=(Get-FileHash -LiteralPath $exe).Hash
-if($actual -ne $recordHash -or ($Sha256 -and $actual -ne $Sha256)){throw 'Unexpected application hash'}
+Assert-LumenApplication $exe $record.application
 if((Get-Item $exe).VersionInfo.ProductVersion -ne $version){throw 'Unexpected application version'}
 Copy-Item -LiteralPath $Icon -Destination "$stage/LumenArc.ico"
 & "$PSScriptRoot/branding-test.ps1" -Exe $exe -Icon "$stage/LumenArc.ico"
@@ -63,6 +63,7 @@ if($LASTEXITCODE){throw 'Cannot archive the application sources'}
 # Include the exact packaging scripts used for this build, including local revisions.
 $zip=[IO.Compression.ZipFile]::Open($source,'Update')
 try {
+    Assert-LumenArchiveEntry $zip $LumenAdapterGuide $record.guide
     foreach ($entry in 'scripts/release/LumenArc.iss','scripts/release/installer.ps1','scripts/tests/installer-test.ps1') {
         $old=$zip.GetEntry($entry)
         if($old){$old.Delete()}
@@ -70,14 +71,19 @@ try {
     }
 } finally {$zip.Dispose()}
 & "$PSScriptRoot/privacy-test.ps1" -Archive $source
-& $Compiler --no-signing --no-ide-signtools --quiet-progress "--define=AppVersion=$version" "--output-dir=$out" "$stage/LumenArc.iss"
-if($LASTEXITCODE){throw 'Inno Setup compilation failed'}
+$applicationStream=[IO.File]::OpenRead($exe)
+try {
+    Assert-LumenApplication $exe $record.application
+    & $Compiler --no-signing --no-ide-signtools --quiet-progress "--define=AppVersion=$version" "--output-dir=$out" "$stage/LumenArc.iss"
+    if($LASTEXITCODE){throw 'Inno Setup compilation failed'}
+} finally { $applicationStream.Dispose() }
 $name="LumenArc-$version-Setup-x64.exe"
 $setup=Join-Path $out $name
 & "$PSScriptRoot/privacy-test.ps1" -Binary $setup
 if ((Get-AuthenticodeSignature -LiteralPath $setup).Status -ne 'NotSigned'){throw 'Unexpected installer signature status'}
 $hash=(Get-FileHash -LiteralPath $setup).Hash
-@("$actual  LumenArc.exe","$hash  $name") | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding utf8NoBOM
-[ordered]@{commit=$tip;version=$version;compiler=$compilerVersion;application=$actual;installer=$hash;source=(Get-FileHash $source).Hash; signed=$false} |
+Assert-LumenApplication $exe $record.application
+@("$($record.application)  LumenArc.exe","$hash  $name") | Set-Content -LiteralPath "$out/SHA256SUMS.txt" -Encoding utf8NoBOM
+[ordered]@{commit=$tip;version=$version;compiler=$compilerVersion;application=$record.application;installer=$hash;source=(Get-FileHash $source).Hash; signed=$false} |
     ConvertTo-Json | Set-Content -LiteralPath "$out/build.json" -Encoding utf8NoBOM
 "PASS unsigned installer $setup"

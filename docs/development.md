@@ -87,11 +87,44 @@ Release 使用 Rust 的 z 级体积优化、跨依赖完整 LTO 和单代码生�
 
 ## 构建和验证
 
-需要 x64 MSVC Rust、Visual Studio C++ 工具及 Windows SDK 的资源编译器。rust-toolchain.toml 固定 1.100.1，Cargo.lock 固定依赖，GPUI Component 0.13.0 匹配 gpui-pre 0.3.16，管理进程直接初始化 Windows 后端、组件与图标资源。后台进程不创建界面组件。请将 [vendor 依赖补丁](../vendor/README.md) 与源码一同保留。工程不引用同级项目。首次构建需要下载依赖。若全局 Cargo 镜像缺包，可在当前 PowerShell 进程中单独指定 CARGO_HOME。
+### 工具与依赖
+
+使用 Windows x64 MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK 的资源编译器。完整回归使用 PowerShell 7.4 或更高版本。运行 Python 适配器用例前，用 `python -c "import sys; print(sys.executable)"` 确认 Python 3 解释器能启动。
+
+[rust-toolchain.toml](../rust-toolchain.toml) 固定 Rust 1.100.1。GPUI Component 0.13.0 匹配 gpui-pre 0.3.16。请将 [vendor 依赖补丁](../vendor/README.md) 与源码一同保留。工程不引用同级项目。管理进程初始化 Windows 后端、组件与图标资源，后台进程不创建界面组件。
+
+主程序和[官方适配器](../src/peripherals/official/README.md)各自维护一份 `Cargo.lock`。[build.rs](../build.rs) 会以 `--release --locked --offline` 编译两个适配器并嵌入主程序。即使主程序允许联网，嵌套构建也必须能从同一个 Cargo 缓存读取适配器依赖。
+
+### 准备缓存与离线检查
+
+从仓库根目录运行。若要使用项目缓存，在当前 PowerShell 会话中设置 `CARGO_HOME`。已有完整缓存时跳过两条 `fetch` 命令。改用其他缓存或更新锁文件后，先在联网环境中补齐依赖。
 
 ~~~powershell
 $env:CARGO_HOME = "$PWD\.cargo-home"
-cargo fmt --check
+cargo fetch --locked --target x86_64-pc-windows-msvc
+cargo fetch --locked --target x86_64-pc-windows-msvc --manifest-path src/peripherals/official/Cargo.toml
+~~~
+
+以下命令禁止联网和更改锁文件。主程序的 `check` 不执行完整链接或回归测试。适配器常规测试默认跳过真实设备探测。
+
+~~~powershell
+cargo check --frozen --all-targets
+cargo test --frozen --manifest-path src/peripherals/official/Cargo.toml --all-targets
+~~~
+
+单独运行 Cargo 检查时，如果嵌套构建在很深的临时路径中失败，可将 `CARGO_TARGET_DIR` 指向较短的独立目录后重试。只有提供 `-Binary` 或 `-Exe` 等参数的脚本才能显式指定其他程序路径。
+
+完整回归建议使用默认的 `target/`。`review-power.ps1`、`probe-display.ps1`、`edges.ps1` 和 `build-delay.ps1` 直接读取 `target/debug/lumenarc.exe`，通用测试宿主默认读取 `target/release/lumenarc.exe`。如在当前会话中改过输出目录，先执行 `Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue` 清除该会话的环境变量，再按下节重新构建。此命令不会删除编译目录。
+
+### 常用构建与回归
+
+完整的持续集成步骤见 [Windows 工作流](../.github/workflows/windows.yml)。下列命令还包括本地 Release 构建和界面回归。
+
+~~~powershell
+cargo fmt --all --check
+cargo fmt --manifest-path src/peripherals/official/Cargo.toml --check
+cargo test --manifest-path src/peripherals/official/Cargo.toml --locked --all-targets
+cargo clippy --manifest-path src/peripherals/official/Cargo.toml --locked --all-targets -- -D warnings
 pwsh -NoProfile -File .\scripts\tests\dependencies.ps1
 # 检查本机状态文件的 Git 忽略与发布归档过滤规则
 pwsh -NoProfile -File .\scripts\tests\local-files.ps1
@@ -150,12 +183,21 @@ pwsh -NoProfile -File .\scripts\performance\startup.ps1 -Runs 7 -SolarReopen -Tr
 卸载器在 `usAppMutexCheck` 调用安装目录的 `LumenArc.exe --quit-for-uninstall`。程序核对运行路径，有窗口时沿用托盘退出确认，仅后台运行时发送退出请求。卸载器最多轮询 20 秒，再由 AppMutex 拦截仍在运行的实例。该改动需要更新卸载器，应用内更新保留原卸载器。运行 `pwsh -File scripts/tests/ui-test.ps1 -Binary ./target/debug/lumenarc.exe -Uninstall` 可用本机 `target/inno-tools/compiler/ISCC.exe` 编译隔离测试包，验证自选安装目录、原位升级、托盘、窗口、未保存草稿和便携版共存场景。
 
 ~~~powershell
+$compiler = 'C:\Program Files\Inno Setup 7\ISCC.exe'  # 按实际安装位置修改
 $out = Join-Path $PWD "target/installer-$([guid]::NewGuid())"
-pwsh -NoProfile -File scripts/release/installer.ps1 -OutputDirectory $out
-pwsh -NoProfile -File scripts/tests/installer-test.ps1 -PackageDirectory $out -Compiler 'C:\Program Files\Inno Setup 7\ISCC.exe'
+pwsh -NoProfile -File scripts/release/installer.ps1 -OutputDirectory $out -Compiler $compiler
+pwsh -NoProfile -File scripts/tests/installer-test.ps1 -PackageDirectory $out -Compiler $compiler
 ~~~
 
-构建脚本默认调用发布构建，可用 `-Offline` 复用依赖缓存。也可传入同一提交已验证的 `-Binary` 和 `-Sha256`，避免误用旧程序。两个脚本均支持 `-Compiler` 指定 ISCC.exe，默认支持放在 `target/inno-tools/compiler` 的便携版。若未找到图标，请用 `-Icon` 指定本次构建生成的 LumenArc.ico。输出目录必须尚不存在。
+`installer.ps1` 默认调用发布构建，可用 `-Offline` 复用依赖缓存。也可传入同一提交已验证的 `-Binary` 和 `-Sha256`。若未找到图标，请用 `-Icon` 指定本次构建生成的 LumenArc.ico。输出目录必须尚不存在。
+
+各入口查找 Inno Setup 7 编译器的方式不同。下表中的项目路径指 `target/inno-tools/compiler/ISCC.exe`，不随 `CARGO_TARGET_DIR` 改变。
+
+| 入口 | 未指定编译器时 | 支持 `-Compiler` |
+| --- | --- | --- |
+| `scripts/release/installer.ps1` | 依次检查项目路径、当前用户和系统的 Inno Setup 7 安装目录、PATH | 是 |
+| `scripts/tests/installer-test.ps1`、`scripts/tests/update-test.ps1 -Installed` | 仅使用项目路径 | 是 |
+| `scripts/tests/ui-test.ps1 -Uninstall` | 固定使用项目路径，运行前确认该文件可用 | 否 |
 
 安装器包括应用、许可证、NOTICE、图标许可和当前提交对应的源码归档，排除本地 dist 目录。构建目录中的 stage 保留供测试使用。回归脚本重新编译独立测试副本，替换安装标识、互斥量、快捷方式和注册表路径，不启动实际应用。对外发布前仍需对公开分支执行下方的隐私检查。
 
@@ -217,7 +259,7 @@ $python = python -c "import sys; print(sys.executable)"
 
 ## 一键更新发布与验证
 
-正式版使用标签 `vX.Y.Z`。从同一份干净的公开提交构建程序，然后按以下顺序生成附件。请确保工作目录含匹配的发布图标。
+正式版使用标签 `vX.Y.Z`。从同一份干净的公开提交构建程序，然后按以下顺序生成附件。打包前检查 `dist/LumenArc.ico` 和 `dist/LumenArc.png` 是否存在且与本次发布匹配。主线忽略 `dist/`，全新检出时需另行准备这些资源。
 
 ```powershell
 ./scripts/release/build.ps1
@@ -228,9 +270,21 @@ $installer = "$PWD/target/installer-$([guid]::NewGuid())"
 ./scripts/release/package.ps1 -Ref HEAD -InstallerDirectory $installer
 ```
 
-干净检出的发布构建在 EXE 旁生成 .build.json，记录提交、构建输入、锁文件、平台及程序哈希。两种打包入口均要求该清单。旧二进制请重新构建。
+### 构建输入和发布记录
 
-上传最后一条命令生成的便携 ZIP、源码 ZIP、LumenArc.exe、LumenArc-X.Y.Z-Setup-x64.exe 和 SHA256SUMS.txt。清单必须包含独立 EXE 和安装包的唯一校验值。未签名期间，发布权限和 GitHub HTTPS 是信任基础。只通过自动检查发现版本，下载仍需用户确认。
+1. [构建脚本](../scripts/release/build.ps1)检查暂存区和工作区中的受控输入，包括 `Cargo.toml`、`Cargo.lock`、`build.rs`、`rust-toolchain.toml`、`src/`、`vendor/` 和[适配器开发指南](adapters/适配器开发指南.txt)。普通 Markdown 改动不影响这个检查。发布前仍要检查完整工作区，确保要分发的文档已经包含在目标提交中。
+2. 输入干净时，脚本从固定的 HEAD 提交导出输入快照，用独立的源码和输出目录编译，结束后清理临时目录。编译期间原工作区的短暂改动不会混入快照。输出目录位于 `CARGO_TARGET_DIR` 或默认的 `target/` 下，应预留全量编译空间。输入有本地改动时，脚本可在工作区编译，但不会为该次构建签发发布记录。
+3. 写入记录前再次核对 HEAD 和输入。成功后在 `release/lumenarc.exe` 旁生成 `lumenarc.exe.build.json`，记录提交、输入摘要、锁文件、平台、构建配置、指南和程序哈希。记录必须指向真实提交。不同提交之间仅在受控输入相同且其他检查通过时才可复用记录。旧格式记录需要重新构建。
+4. Rust 的 `include_str!` 保留指南的实际换行符。[Git 属性](../.gitattributes)固定该文件为 LF；即使 Git 差异为空，脚本也会比较工作区原始字节与提交中的文件。若出现换行差异，先保留自己的修改，将指南保存为 UTF-8、LF 后再核对。指南内容变化后需要重新构建。
+5. 两个打包入口使用已验证记录中的程序哈希核对暂存 EXE，并核对源码 ZIP 中的指南。便携 ZIP 还会复核内部 EXE 和指南。安装包另查 `LICENSE` 和 `NOTICE`，并在调用 Inno Setup 时保持暂存 EXE 只读打开。
+
+运行 `pwsh -NoProfile -File ./scripts/tests/build-record.ps1` 可在临时 Git 仓库中验证上述流程。测试用 Cargo 编译最小程序，并调用实际打包脚本。版本资源、品牌检查和 Inno Setup 使用测试替身。正式发布仍需对真实应用执行资源检查、安装与卸载回归及附件验收。
+
+### 发布附件与在线更新
+
+上传最后一条命令生成的便携 ZIP、源码 ZIP、LumenArc.exe、LumenArc-X.Y.Z-Setup-x64.exe 和 SHA256SUMS.txt。清单必须包含独立 EXE 和安装包的唯一校验值。未签名期间，发布权限和 GitHub HTTPS 是信任基础。
+
+启用「自动检查更新」后，程序每天检查 GitHub Releases。用户也可在「设置」页的版本信息下方点击「立即检查」，或从托盘菜单选择「检查更新」。发现新版后，下载仍需用户确认。
 
 更新下载使用 WinHTTP，单次接收超时为 60 秒，每个文件的下载预算为 15 分钟，重试沿用该预算。每次从 GitHub 原地址重新获取重定向地址。HTTP 206 只接受起点、终点和总长一致的剩余数据，200 替换已有数据，416 在重试额度内清空断点。断点仅保留在本次操作的内存中。运行日志记录文件、阶段、重试次数、字节数、耗时、HTTP 状态或 WinHTTP 错误号，不记录签名地址。
 
@@ -242,6 +296,7 @@ $installer = "$PWD/target/installer-$([guid]::NewGuid())"
 
 ```powershell
 ./scripts/tests/update-test.ps1 -Current $old -Next $new
-./scripts/tests/update-test.ps1 -Current $old -Next $new -Installed
+$compiler = 'C:\Program Files\Inno Setup 7\ISCC.exe'  # 按实际安装位置修改
+./scripts/tests/update-test.ps1 -Current $old -Next $new -Installed -Compiler $compiler
 ./scripts/tests/ui-test.ps1 -Binary $old -UpdateNext $new
 ```
