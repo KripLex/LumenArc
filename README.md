@@ -2,7 +2,7 @@
 
 按日出日落或固定时间，让 Windows 11 自动切换深浅色。系统和应用可以分别设置，也能为每台显示器安排亮度和刷新率，定时调整待机、电源模式和外接设备。
 
-**Windows 11 x64 · v0.1.4**　[下载安装包](https://github.com/KripLex/LumenArc/releases/download/v0.1.4/LumenArc-0.1.4-Setup-x64.exe) · [下载便携包](https://github.com/KripLex/LumenArc/releases/download/v0.1.4/LumenArc-0.1.4-windows-x64.zip) · [发布说明与校验值](https://github.com/KripLex/LumenArc/releases/tag/v0.1.4)
+**Windows 11 x64 · v0.1.5**　[下载安装包](https://github.com/KripLex/LumenArc/releases/download/v0.1.5/LumenArc-0.1.5-Setup-x64.exe) · [下载便携包](https://github.com/KripLex/LumenArc/releases/download/v0.1.5/LumenArc-0.1.5-windows-x64.zip) · [发布说明与校验值](https://github.com/KripLex/LumenArc/releases/tag/v0.1.5)
 
 ![晨昏线概览，展示日出日落时间轴、当前状态和自动化记录](docs/images/overview.png)
 
