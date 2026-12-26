@@ -743,6 +743,7 @@ impl Drop for Panel {
         if self.v.cfg.sampling {
             self.samples
                 .event("ui", self.page as u8, SampleEvent::UiClose, None);
+            crate::notify_ui_closed();
         }
         crate::background::log(&format!(
             "管理窗口关闭，存续 {} ms",
@@ -1733,14 +1734,15 @@ impl Panel {
                     self.coords = Some(Coordinates::new(&self.v.cfg, w, cx));
                 }
                 self.scroll.set_offset(point(px(0.), px(0.)));
-                let refresh = p.monitors()
-                    && (self.page.group().is_none() || p == Page::Overview || self.page == p);
+                let refresh = p.monitors() && (self.page.group().is_none() || self.page == p);
                 self.page = p;
                 self.sync_nav_scroll();
                 if p == Page::Peripherals && self.connected {
                     self.send(Cmd::RefreshPeripherals, cx)
                 } else if p == Page::Brightness && self.rates_tab && self.connected {
                     self.send(Cmd::Display(crate::refresh::Action::Scan), cx)
+                } else if p == Page::Overview && self.connected {
+                    self.send(Cmd::OpenDashboard, cx)
                 } else if refresh && self.connected {
                     self.send(Cmd::ScanPower, cx)
                 }

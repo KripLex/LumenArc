@@ -1335,6 +1335,7 @@ fn unchanged_inputs_share_profiles_and_pause_suppresses_only_routine_ticks() {
     let versions = ScreenVersions::default();
     let (send, rx) = mpsc::channel();
     let mut worker = Worker {
+        sampling: SamplingSession::default(),
         trial_guard: Default::default(),
         activity: Arc::new(()),
         send: Some(send),

@@ -47,6 +47,8 @@ pub enum Cmd {
     #[serde(skip)]
     PowerChange(bool, Option<bool>),
     #[serde(skip)]
+    UiClosed,
+    #[serde(skip)]
     PowerResult(
         Box<(crate::power::Report, crate::power::History)>,
         std::sync::Arc<()>,
@@ -400,6 +402,7 @@ fn handle(f: &mut File, tx: &Tx) -> Result<()> {
     ensure!(!matches!(
         c,
         Cmd::Found(..)
+            | Cmd::UiClosed
             | Cmd::PowerResult(..)
             | Cmd::VerifiedScreens(_)
             | Cmd::ShowSection(5..)

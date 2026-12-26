@@ -38,6 +38,11 @@ pub enum Event {
     UiOpen,
     UiReady,
     UiClose,
+    UiClosed,
+    #[serde(rename = "ui_settled_120s")]
+    UiSettled120s,
+    PowerBefore,
+    PowerAfter,
     Periodic,
     Enabled,
     ThemeBefore,

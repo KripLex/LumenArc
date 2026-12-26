@@ -47,13 +47,16 @@ foreach($kind in 'host','ui'){
         $previous=$row
       }
       if($null -eq $row.request){continue}
-      # Location and theme request numbers are independent within a process.
+      # Request numbers for each event family are independent within a process.
       $key=($row.event -split '_',2)[0]+':'+$row.request
-      if($row.event -in 'location_begin','theme_before'){$baselines[$key]=$row;continue}
+      if($row.event -in 'location_begin','theme_before','power_before','ui_closed'){$baselines[$key]=$row;continue}
       $before=$baselines[$key]
       if(!$before){continue}
       [pscustomobject]@{Role=$kind;PID=$row.pid;Created100ns=$row.created_100ns;Request=$row.request;At=Get-SampleTime $row;Event=$row.event
         Before=$before.handles;After=$row.handles;Delta=([long]$row.handles-[long]$before.handles)
+        ThreadDelta=if($null -ne $row.resources.threads -and $null -ne $before.resources.threads){[long]$row.resources.threads-[long]$before.resources.threads}
+        PrivateWsDeltaBytes=if($null -ne $row.private_ws -and $null -ne $before.private_ws){[long]$row.private_ws-[long]$before.private_ws}
+        CommitDeltaBytes=if($null -ne $row.commit -and $null -ne $before.commit){[long]$row.commit-[long]$before.commit}
         Changes=Get-KindChange $before $row}
     }
     $ws=$data|Where-Object {$null -ne $_.private_ws}|Measure-Object private_ws -Maximum -Average
@@ -61,6 +64,8 @@ foreach($kind in 'host','ui'){
     $periodic=@($data|Where-Object {$_.event -eq 'periodic' -or !$_.event -or $_.event -eq 'legacy'})
     $threadCounts=@($data|ForEach-Object {if($null -ne $_.resources.threads){$_.resources.threads}})
     $settled=@($pairs|Where-Object Event -eq 'location_settled')
+    $powerPairs=@($pairs|Where-Object Event -eq 'power_after')
+    $ui120=@($pairs|Where-Object Event -eq 'ui_settled_120s')
     $themeSettled=@($pairs|Where-Object Event -eq 'theme_settled')
     $theme60=@($pairs|Where-Object Event -eq 'theme_settled_60s')
     $status=if($last.event -in 'ui_close','host_exit'){'close recorded'}elseif(!$last.event -or $last.event -eq 'legacy'){'legacy'}else{'no closing sample'}
@@ -76,6 +81,10 @@ foreach($kind in 'host','ui'){
       KindChanges=Get-KindChange $first $last
       MaxThreads=if($threadCounts.Count){($threadCounts|Measure-Object -Maximum).Maximum}
       LastUSER=$last.resources.user;LastGDI=$last.resources.gdi
+      PowerScanPairs=$powerPairs.Count
+      LastPowerScanDelta=if($powerPairs.Count){$powerPairs[-1].Delta}
+      UiSettled120sPairs=$ui120.Count
+      LastUiSettled120sDelta=if($ui120.Count){$ui120[-1].Delta}
       ThemeAttempts=@($data|Where-Object event -eq 'theme_before').Count
       ThemeErrors=@($data|Where-Object event -eq 'theme_failed').Count
       ThemeSettledPairs=$themeSettled.Count

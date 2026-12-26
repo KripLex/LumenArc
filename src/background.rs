@@ -395,6 +395,11 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut theme_sequence = 0u64;
     // Both deadlines are relative to dispatch, not to the previous sample.
     let mut theme_settle = None;
+    let mut ui_settle = None;
+    let mut ui_request = 0_u64;
+    let mut dashboard_scan = None;
+    const UI_SETTLE: Duration = Duration::from_secs(120);
+    const DASHBOARD_TTL: Duration = Duration::from_secs(60);
     let mut errors: [Option<String>; 2] = [None, None];
     let mut journal = Journal::load();
     let mut observed = [None; 2];
@@ -421,6 +426,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut initial = true;
     let mut receipt = None;
     let mut power_worker = power::Worker::new(tx.clone(), state.power.clone());
+    power_worker.set_sampling(cfg.sampling);
     let mut power = power::Report::default();
     let mut power_page = 0u64;
     let mut power_due = 0;
@@ -474,6 +480,12 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         if matches!(cmd, Cmd::PowerChange(true, _)) {
             display.changed()
         }
+        if matches!(cmd, Cmd::PowerChange(..) | Cmd::ClockChanged) {
+            dashboard_scan = None;
+        }
+        if matches!(cmd, Cmd::OpenDashboard) {
+            ui_settle = None;
+        }
         let refresh_power = matches!(cmd, Cmd::Tick | Cmd::ClockChanged | Cmd::PowerChange(..));
         if matches!(cmd, Cmd::Tick | Cmd::PowerChange(..))
             && let Some(pending) = &mut removal
@@ -488,6 +500,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         if !matches!(
             cmd,
             Cmd::Get
+                | Cmd::UiClosed
                 | Cmd::OpenDashboard
                 | Cmd::EnsurePowerScan
                 | Cmd::Show
@@ -569,6 +582,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         let invalidate = !matches!(
             cmd,
             Cmd::Get
+                | Cmd::UiClosed
                 | Cmd::Show
                 | Cmd::Quit
                 | Cmd::ForceQuit
@@ -580,6 +594,14 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         let importing = matches!(cmd, Cmd::Import(_));
         let stale_message = "显示器列表已变化，请重新检测并核对屏幕配置后保存";
         let cmd = match cmd {
+            Cmd::UiClosed => {
+                if cfg.sampling {
+                    ui_request = ui_request.wrapping_add(1);
+                    samples.event("host", 0, Event::UiClosed, Some(ui_request));
+                    ui_settle = Some((std::time::Instant::now(), ui_request));
+                }
+                Cmd::Get
+            }
             Cmd::PowerResult(result, _activity) => {
                 power = result.0;
                 for change in power.changes.drain(..) {
@@ -789,7 +811,12 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 }
                 show()
             }
+            // Count from dispatch, so repeated opens also share in-flight scans.
+            Cmd::OpenDashboard
+                if dashboard_scan
+                    .is_some_and(|at: std::time::Instant| at.elapsed() < DASHBOARD_TTL) => {}
             Cmd::OpenDashboard | Cmd::ScanPower => {
+                dashboard_scan = Some(std::time::Instant::now());
                 power_action = power::Action::Scan;
                 display.action(crate::refresh::Action::Scan, &now, cfg.pos(&state));
                 adapters.refresh();
@@ -893,6 +920,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                     }
                     if c.sampling != cfg.sampling {
                         theme_settle = None;
+                        ui_settle = None;
+                        power_worker.set_sampling(c.sampling);
                         settle = None;
                         log(if c.sampling {
                             "性能采样已开启"
@@ -1292,6 +1321,14 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 theme_settle = Some((start, id, Event::ThemeSettled60s));
             }
         }
+        if let Some((start, id)) = ui_settle
+            && start.elapsed() >= UI_SETTLE
+        {
+            ui_settle = None;
+            if !quit && unsafe { crate::shell::settings_window() }.is_none() {
+                samples.event("host", 0, Event::UiSettled120s, Some(id));
+            }
+        }
         // UpdateExit already required an idle worker, including its reports.
         // Keep it alive until persistence has committed the handoff.
         if quit && !update_request {
@@ -1488,6 +1525,9 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 .saturating_sub(jiff::Timestamp::now().as_millisecond())
                 .max(1) as u64,
         );
+        if let Some((start, _)) = ui_settle {
+            wait = wait.min(UI_SETTLE.saturating_sub(start.elapsed()));
+        }
         if let Some((start, _, stage)) = theme_settle {
             let seconds = if stage == Event::ThemeSettled { 10 } else { 60 };
             wait = wait.min(Duration::from_secs(seconds).saturating_sub(start.elapsed()));

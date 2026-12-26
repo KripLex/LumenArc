@@ -621,7 +621,11 @@ struct Work {
     epoch: u64,
 }
 type TrialGuard = Arc<std::sync::Mutex<Option<std::os::windows::io::OwnedHandle>>>;
+// A new token per sampling session prevents a late driver response from
+// completing a pair after sampling was disabled, cleared and re-enabled.
+type SamplingSession = Arc<std::sync::Mutex<Option<Arc<()>>>>;
 pub struct Worker {
+    sampling: SamplingSession,
     trial_guard: TrialGuard,
     activity: Arc<()>,
     send: Option<mpsc::Sender<Work>>,
@@ -631,7 +635,12 @@ pub struct Worker {
     last: Option<Arc<Input>>,
 }
 impl Worker {
+    pub fn set_sampling(&self, enabled: bool) {
+        *self.sampling.lock().unwrap() = enabled.then(|| Arc::new(()));
+    }
     pub fn new(tx: Tx, history: History) -> Self {
+        let sampling = SamplingSession::default();
+        let session = sampling.clone();
         let (send, rx) = mpsc::channel::<Work>();
         let epoch = Arc::new(AtomicU64::new(0));
         let clock = epoch.clone();
@@ -639,6 +648,9 @@ impl Worker {
         let guard = trial_guard.clone();
         let (complete, done) = mpsc::channel();
         std::thread::spawn(move || {
+            use crate::diagnostics::{Event, Recorder};
+            let mut samples = Recorder::default();
+            let mut scan_id = 0_u64;
             let mut engine = Engine {
                 low: brightness::Registry::load(),
                 trial_guard: guard,
@@ -695,6 +707,18 @@ impl Worker {
                         Action::Scan
                     } else {
                         action
+                    };
+                // Measure actual full scans after coalescing, including supply changes.
+                let capture =
+                    if matches!(read, Action::Scan | Action::Refresh { display: true, .. }) {
+                        let token = session.lock().unwrap();
+                        if token.is_some() {
+                            scan_id = scan_id.wrapping_add(1);
+                            samples.event("host", 0, Event::PowerBefore, Some(scan_id));
+                        }
+                        token.clone()
+                    } else {
+                        None
                     };
                 let mut devices = hardware::read(&mut report, &input.rules, read);
                 let now = ZonedDateTime::now();
@@ -765,6 +789,13 @@ impl Worker {
                     report.verified_low.clone_from(&last_report.verified_low);
                     report.brightness.clone_from(&last_report.brightness)
                 }
+                drop(devices);
+                if let Some(token) = capture {
+                    let current = session.lock().unwrap();
+                    if current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &token)) {
+                        samples.event("host", 0, Event::PowerAfter, Some(scan_id));
+                    }
+                }
                 // Keep the worker busy until the host consumes any queued
                 // report. An update must not overtake its journal changes.
                 // Unchanged routine reads need no round trip to the host.
@@ -796,6 +827,7 @@ impl Worker {
             let _ = complete.send(());
         });
         Self {
+            sampling,
             activity: Arc::new(()),
             done,
             scan_request: 0,

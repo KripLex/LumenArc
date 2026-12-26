@@ -13,9 +13,17 @@
 
 记录结果时附上提交号、构建配置、Windows 版本和测试条件。原始采样留在本机，发布前检查是否包含设备信息或本地路径。
 
+## 概览与关窗对照
+
+运行 `./scripts/report.ps1 -Path .\report.json -Details` 查看同一后台进程内的配对结果。每类事件独立编号。
+
+- `power_before` 和 `power_after` 覆盖工作线程合并请求后实际执行的完整电源扫描，从读取设备前到处理计划并释放本轮设备对象后。常规局部轮询和移除配置前的核验不计入。可查看 `PowerScanPairs` 和 `LastPowerScanDelta`。
+- `ui_closed` 是后台收到关窗通知时的基线。`ui_settled_120s` 是最后一次关窗约 120 秒后的后台读数。重新开窗、停采和退出会取消等待。可查看 `UiSettled120sPairs` 和 `LastUiSettled120sDelta`。窗口进程自己的 `ui_close` 不参与后台配对。
+- `Delta`、`ThreadDelta`、`PrivateWsDeltaBytes`、`CommitDeltaBytes` 分别给出句柄、线程、私有工作集字节数和提交字节数的变化。读数覆盖整个后台进程，同期刷新率和外设活动也可能影响差值。判断持续增长需对比多轮静置结果。
+
 ## 主题切换对照
 
-在设置中导出诊断后，运行 `./scripts/report.ps1 -Path .\report.json -Details`。同一后台进程内按事件类型和请求号配对，定位和主题的编号互不影响。
+在设置中导出诊断后，运行 `./scripts/report.ps1 -Path .\report.json -Details`。同一后台进程内按事件类型和请求号配对，各类事件的编号互不影响。
 
 - `theme_before` 为写入前的基线。报告明细的 `Before` 取自这条记录。
 - `theme_after` 表示已提交异步通知，其他程序可能仍在处理。任一目标写入失败时改记 `theme_failed`。

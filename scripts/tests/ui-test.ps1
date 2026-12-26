@@ -947,18 +947,22 @@ try {
    $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
    $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](920*$scale),[int](1080*$scale),22)
    Start-Sleep -Milliseconds 800
+   # Compare the end of the list relative to a fixed item in the same
+   # scroll pane. Windows can clamp the requested height on high-DPI screens.
+   function Get-HistoryExtent([string]$Button) {
+     $end=Get-TestControl $Button
+     $anchor=Get-TestControl 'overview-显示参数'
+     $end[1]-$anchor[1]
+   }
    Save-WindowImage recent
+   $recent=Get-HistoryExtent '查看更多（余 2 条）'
    Send-ControlClick '查看更多（余 2 条）'
    Save-WindowImage expanded
+   $expanded=Get-HistoryExtent '收起'
    Send-ControlClick 收起
    Save-WindowImage collapsed
-   # The two older entries occupy the region below the original card.
-   $samples=foreach($imageName in 'recent','expanded','collapsed') {
-     $bitmap=[Drawing.Bitmap]::new("$d/$imageName.png")
-     try { $bitmap.GetPixel([int](400*$scale),[int](980*$scale)).ToArgb() }
-     finally { $bitmap.Dispose() }
-   }
-   if($samples[0] -eq $samples[1] -or $samples[0] -ne $samples[2]){throw 'History expand/collapse failed'}
+   $collapsed=Get-HistoryExtent '查看更多（余 2 条）'
+   if($expanded-$recent -lt 40 -or [math]::Abs($collapsed-$recent) -gt 2){throw "History expand/collapse failed: $recent $expanded $collapsed"}
    # A failed color write must surface on the page with the retry action.
    $v=Invoke-LumenArcProbe Get
    [IO.File]::WriteAllText("$d/fail-0",'1')

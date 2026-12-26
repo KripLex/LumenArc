@@ -69,6 +69,14 @@ fn host_revision() -> Option<isize> {
         (!h.is_null()).then(|| GetWindowLongPtrW(h, GWLP_USERDATA))
     }
 }
+fn notify_ui_closed() {
+    unsafe {
+        let host = FindWindowW(host_class().as_ptr(), null());
+        if !host.is_null() {
+            PostMessageW(host, WM_APP + 2, 0, 0);
+        }
+    }
+}
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -221,6 +229,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
             WM_RBUTTONUP => menu(h),
             _ => (),
         },
+        v if v == WM_APP + 2 => dispatch(Cmd::UiClosed),
         v if Some(&v) == TASK.get() => icon(h, NIM_ADD),
         WM_TIMER if w == 1 => icon(h, NIM_ADD),
         WM_DISPLAYCHANGE | WM_DEVICECHANGE | WM_POWERBROADCAST => {
