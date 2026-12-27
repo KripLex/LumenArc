@@ -53,6 +53,9 @@ foreach($kind in 'host','ui'){
       $before=$baselines[$key]
       if(!$before){continue}
       [pscustomobject]@{Role=$kind;PID=$row.pid;Created100ns=$row.created_100ns;Request=$row.request;At=Get-SampleTime $row;Event=$row.event
+        ScanSource=$row.scan.source
+        DeviceChanges=$row.scan.device_changes
+        DisplayChanges=$row.scan.display_changes
         Before=$before.handles;After=$row.handles;Delta=([long]$row.handles-[long]$before.handles)
         ThreadDelta=if($null -ne $row.resources.threads -and $null -ne $before.resources.threads){[long]$row.resources.threads-[long]$before.resources.threads}
         PrivateWsDeltaBytes=if($null -ne $row.private_ws -and $null -ne $before.private_ws){[long]$row.private_ws-[long]$before.private_ws}
@@ -66,6 +69,8 @@ foreach($kind in 'host','ui'){
     $settled=@($pairs|Where-Object Event -eq 'location_settled')
     $powerPairs=@($pairs|Where-Object Event -eq 'power_after')
     $ui120=@($pairs|Where-Object Event -eq 'ui_settled_120s')
+    $ui180=@($pairs|Where-Object Event -eq 'ui_settled_180s')
+    $ui300=@($pairs|Where-Object Event -eq 'ui_settled_300s')
     $themeSettled=@($pairs|Where-Object Event -eq 'theme_settled')
     $theme60=@($pairs|Where-Object Event -eq 'theme_settled_60s')
     $status=if($last.event -in 'ui_close','host_exit'){'close recorded'}elseif(!$last.event -or $last.event -eq 'legacy'){'legacy'}else{'no closing sample'}
@@ -82,9 +87,14 @@ foreach($kind in 'host','ui'){
       MaxThreads=if($threadCounts.Count){($threadCounts|Measure-Object -Maximum).Maximum}
       LastUSER=$last.resources.user;LastGDI=$last.resources.gdi
       PowerScanPairs=$powerPairs.Count
+      PowerScanSources=(@($powerPairs|Where-Object ScanSource|Group-Object ScanSource|Sort-Object Name|ForEach-Object {"$($_.Name)=$($_.Count)"}) -join ', ')
       LastPowerScanDelta=if($powerPairs.Count){$powerPairs[-1].Delta}
       UiSettled120sPairs=$ui120.Count
       LastUiSettled120sDelta=if($ui120.Count){$ui120[-1].Delta}
+      UiSettled180sPairs=$ui180.Count
+      LastUiSettled180sDelta=if($ui180.Count){$ui180[-1].Delta}
+      UiSettled300sPairs=$ui300.Count
+      LastUiSettled300sDelta=if($ui300.Count){$ui300[-1].Delta}
       ThemeAttempts=@($data|Where-Object event -eq 'theme_before').Count
       ThemeErrors=@($data|Where-Object event -eq 'theme_failed').Count
       ThemeSettledPairs=$themeSettled.Count

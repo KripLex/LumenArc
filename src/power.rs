@@ -557,6 +557,9 @@ pub enum Action {
     Restore(usize, Option<u64>),
 }
 impl Action {
+    pub fn full_scan(self) -> bool {
+        matches!(self, Self::Scan | Self::Refresh { display: true, .. })
+    }
     pub fn refresh(display: bool, source: Option<bool>) -> Self {
         Self::Refresh {
             display,
@@ -613,7 +616,13 @@ impl Action {
             || matches!(self, Self::Restore(i, _) if i == g)
     }
 }
+pub struct Request {
+    pub action: Action,
+    pub tick: bool,
+    pub scan: crate::diagnostics::ScanInfo,
+}
 struct Work {
+    scan: crate::diagnostics::ScanInfo,
     activity: Arc<()>,
     scan_request: u64,
     input: Arc<Input>,
@@ -666,6 +675,12 @@ impl Worker {
                 while matches!(work.action, Action::Update | Action::Refresh { .. }) {
                     let Ok(mut newer) = rx.try_recv() else { break };
                     if matches!(newer.action, Action::Update | Action::Refresh { .. }) {
+                        // A later routine tick must not obscure the discovery that
+                        // made this a full scan. Preserve counts across merged jobs.
+                        if !newer.action.full_scan() {
+                            newer.scan.source = work.scan.source;
+                        }
+                        newer.scan.merge_counts(work.scan);
                         newer.action.merge_refresh(work.action);
                         work = newer
                     } else {
@@ -674,6 +689,7 @@ impl Worker {
                     }
                 }
                 let Work {
+                    mut scan,
                     activity,
                     scan_request,
                     input,
@@ -709,17 +725,19 @@ impl Worker {
                         action
                     };
                 // Measure actual full scans after coalescing, including supply changes.
-                let capture =
-                    if matches!(read, Action::Scan | Action::Refresh { display: true, .. }) {
-                        let token = session.lock().unwrap();
-                        if token.is_some() {
-                            scan_id = scan_id.wrapping_add(1);
-                            samples.event("host", 0, Event::PowerBefore, Some(scan_id));
-                        }
-                        token.clone()
-                    } else {
-                        None
-                    };
+                if read.full_scan() && !action.full_scan() {
+                    scan.source = crate::diagnostics::ScanSource::SupplyDetected;
+                }
+                let capture = if read.full_scan() {
+                    let token = session.lock().unwrap();
+                    if token.is_some() {
+                        scan_id = scan_id.wrapping_add(1);
+                        samples.power_event(Event::PowerBefore, scan_id, scan);
+                    }
+                    token.clone()
+                } else {
+                    None
+                };
                 let mut devices = hardware::read(&mut report, &input.rules, read);
                 let now = ZonedDateTime::now();
                 // Keep the most recent discovery for disabled tabs without polling
@@ -793,7 +811,7 @@ impl Worker {
                 if let Some(token) = capture {
                     let current = session.lock().unwrap();
                     if current.as_ref().is_some_and(|s| Arc::ptr_eq(s, &token)) {
-                        samples.event("host", 0, Event::PowerAfter, Some(scan_id));
+                        samples.power_event(Event::PowerAfter, scan_id, scan);
                     }
                 }
                 // Keep the worker busy until the host consumes any queued
@@ -859,9 +877,9 @@ impl Worker {
         versions: &ScreenVersions,
         pos: Option<[f64; 2]>,
         paused: bool,
-        action: Action,
-        tick: bool,
+        request: Request,
     ) {
+        let Request { action, tick, scan } = request;
         // IPC reads and idle ticks share the configuration already owned by
         // the worker. Clone the screen profiles only when inputs change.
         let unchanged = self.last.as_ref().is_some_and(|last| {
@@ -889,11 +907,12 @@ impl Worker {
             }));
         }
         let input = Arc::clone(self.last.as_ref().expect("initialized worker input"));
-        if matches!(action, Action::Scan | Action::Refresh { display: true, .. }) {
+        if action.full_scan() {
             self.scan_request = self.scan_request.wrapping_add(1);
         }
         let Some(sender) = &self.send else { return };
         let _ = sender.send(Work {
+            scan,
             activity: self.activity.clone(),
             scan_request: self.scan_request,
             input,

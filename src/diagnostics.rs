@@ -41,6 +41,10 @@ pub enum Event {
     UiClosed,
     #[serde(rename = "ui_settled_120s")]
     UiSettled120s,
+    #[serde(rename = "ui_settled_180s")]
+    UiSettled180s,
+    #[serde(rename = "ui_settled_300s")]
+    UiSettled300s,
     PowerBefore,
     PowerAfter,
     Periodic,
@@ -76,6 +80,8 @@ pub struct Sample {
     event: Event,
     #[serde(default)]
     request: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scan: Option<ScanInfo>,
     #[serde(default)]
     resources: Option<resources::Resources>,
     #[serde(default)]
@@ -91,6 +97,45 @@ pub struct Sample {
     page: u8,
     version: [u32; 3],
 }
+// Closed vocabulary keeps raw device names and window messages out of exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanSource {
+    Dashboard,
+    ScanPower,
+    Reconnect,
+    Section,
+    Safety,
+    ScreenValidation,
+    Restore,
+    DeviceChange,
+    DisplayChange,
+    Topology,
+    Resume,
+    SupplyChange,
+    SupplyDetected,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ScanInfo {
+    pub source: ScanSource,
+    pub device_changes: u32,
+    pub display_changes: u32,
+}
+impl ScanInfo {
+    pub fn new(source: ScanSource) -> Self {
+        Self {
+            source,
+            device_changes: 0,
+            display_changes: 0,
+        }
+    }
+    pub fn merge_counts(&mut self, other: Self) {
+        self.device_changes = self.device_changes.saturating_add(other.device_changes);
+        self.display_changes = self.display_changes.saturating_add(other.display_changes);
+    }
+}
+
 fn ticks(t: FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }
@@ -136,6 +181,7 @@ fn measure(page: u8, event: Event, request: Option<u64>) -> io::Result<Sample> {
             at_ms: Some(at_ms),
             event,
             request,
+            scan: None,
             pid: std::process::id(),
             created_100ns: ticks(start),
             cpu_100ns: ticks(kernel) + ticks(user),
@@ -257,9 +303,23 @@ impl Recorder {
         self.failed = !ok;
     }
     pub fn event(&mut self, role: &str, page: u8, event: Event, request: Option<u64>) {
-        let sample = measure(page, event, request)
-            .ok()
-            .and_then(|s| append(role, &s).ok().map(|()| s));
+        self.record_event(role, page, event, request, None);
+    }
+    pub fn power_event(&mut self, event: Event, id: u64, info: ScanInfo) {
+        self.record_event("host", 0, event, Some(id), Some(info));
+    }
+    fn record_event(
+        &mut self,
+        role: &str,
+        page: u8,
+        event: Event,
+        request: Option<u64>,
+        scan: Option<ScanInfo>,
+    ) {
+        let sample = measure(page, event, request).ok().and_then(|mut s| {
+            s.scan = scan;
+            append(role, &s).ok().map(|()| s)
+        });
         self.apply_sample(sample);
     }
     pub fn start(&mut self, role: &str, now: i64, event: Event) {

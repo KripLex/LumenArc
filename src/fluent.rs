@@ -2,6 +2,15 @@
 use crate::core::Schedule;
 use gpui::{prelude::*, *};
 use jiff::{Timestamp, ZonedDateTime};
+use std::sync::{Arc, OnceLock};
+
+/// Cached OpenType `tnum` feature so live clocks, percentages, rates, and
+/// timestamps align cleanly in columns without per-frame allocations.
+pub fn tabular_nums() -> FontFeatures {
+    static TNUM: OnceLock<FontFeatures> = OnceLock::new();
+    TNUM.get_or_init(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
@@ -269,6 +278,14 @@ impl Palette {
         }
     }
 
+    pub fn segment_hover_bg(self) -> Hsla {
+        if self.high_contrast {
+            rgb(self.hover).into()
+        } else {
+            rgba(if self.is_dark { 0xffffff10 } else { 0xffffff9e }).into()
+        }
+    }
+
     pub fn card_shadow(self) -> Vec<BoxShadow> {
         if self.high_contrast {
             return Vec::new();
@@ -408,6 +425,7 @@ impl Palette {
             .child(
                 div()
                     .font_family("Segoe UI")
+                    .font_features(tabular_nums())
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(self.ink))
@@ -425,6 +443,7 @@ impl Palette {
             .child(
                 div()
                     .font_family("Segoe UI")
+                    .font_features(tabular_nums())
                     .font_weight(FontWeight::MEDIUM)
                     .child(value.into()),
             )
@@ -458,9 +477,16 @@ impl Palette {
             .items_center()
             .gap(px(5.))
             .px(px(9.))
-            .py(px(3.))
+            .py(px(2.))
             .rounded_full()
             .bg(rgba(bg_rgba))
+            .border_1()
+            .border_color(if self.high_contrast {
+                rgb(fg_rgb).into()
+            } else {
+                Hsla::from(rgba((fg_rgb << 8) | if self.is_dark { 0x30 } else { 0x22 }))
+            })
+            .font_features(tabular_nums())
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(fg_rgb))
@@ -472,12 +498,19 @@ impl Palette {
             .flex_none()
             .gap(px(5.5))
             .px(px(8.5))
-            .py(px(2.5))
+            .py(px(1.5))
             .rounded_full()
             .bg(rgba(bg_rgba))
+            .border_1()
+            .border_color(if self.high_contrast {
+                rgb(fg_rgb).into()
+            } else {
+                Hsla::from(rgba((fg_rgb << 8) | if self.is_dark { 0x30 } else { 0x22 }))
+            })
             .child(div().size(px(5.5)).rounded_full().bg(rgb(fg_rgb)))
             .child(
                 div()
+                    .font_features(tabular_nums())
                     .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(fg_rgb))
@@ -529,6 +562,7 @@ impl Palette {
                 div()
                     .h_full()
                     .w(relative(clamped))
+                    .when(clamped > 0., |d| d.min_w(px(height.min(4.))))
                     .rounded_full()
                     .bg(rgb(fill_rgb)),
             )
@@ -541,9 +575,12 @@ impl Palette {
             .items_center()
             .gap(px(5.))
             .px(px(8.))
-            .py(px(2.5))
+            .py(px(1.5))
             .rounded_full()
             .bg(self.inset_bg())
+            .border_1()
+            .border_color(self.inset_border())
+            .font_features(tabular_nums())
             .text_size(px(11.5))
             .text_color(rgb(self.muted))
             .child(text.into())
@@ -574,11 +611,12 @@ impl Palette {
             .items_center()
             .gap(px(5.))
             .px(px(9.))
-            .py(px(3.))
+            .py(px(2.))
             .rounded_full()
             .bg(self.inset_bg())
             .border_1()
             .border_color(self.inset_border())
+            .font_features(tabular_nums())
             .text_size(px(12.))
             .text_color(rgb(self.muted))
             .child(text.into())
@@ -616,8 +654,12 @@ impl Palette {
             .items_center()
             .justify_center()
             .size(px(30.))
-            .rounded(px(7.))
+            .rounded(px(8.))
             .bg(rgba(bg_rgba))
+            .when(!self.high_contrast, |d| {
+                d.border_1()
+                    .border_color(rgba((fg_rgb << 8) | if self.is_dark { 0x2c } else { 0x20 }))
+            })
             .text_color(rgb(fg_rgb))
             .child(glyph(code, 16.))
     }
@@ -650,9 +692,15 @@ impl Palette {
             .flex_none()
             .gap(px(4.))
             .px(px(8.))
-            .py(px(3.))
+            .py(px(2.))
             .rounded_full()
             .bg(rgba(bg))
+            .border_1()
+            .border_color(if self.high_contrast {
+                rgb(fg).into()
+            } else {
+                Hsla::from(rgba((fg << 8) | if self.is_dark { 0x30 } else { 0x22 }))
+            })
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(fg))
@@ -680,6 +728,7 @@ impl Palette {
             .child(
                 div()
                     .font_family("Segoe UI")
+                    .font_features(tabular_nums())
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(self.ink))
@@ -718,6 +767,7 @@ impl Palette {
             .child(
                 div()
                     .font_family("Segoe UI")
+                    .font_features(tabular_nums())
                     .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(self.ink))
@@ -756,20 +806,33 @@ pub fn glyph(code: char, sz: f32) -> Div {
 }
 
 pub fn switch(on: bool, p: Palette) -> Div {
+    let off_thumb = if p.high_contrast {
+        p.ink
+    } else if p.is_dark {
+        0xcbd2df
+    } else {
+        p.muted
+    };
     let thumb = div()
-        .size(px(13.))
+        .size(px(14.))
         .rounded_full()
-        .bg(rgb(if on { p.on_accent } else { p.muted }))
-        .when(on && !p.high_contrast, |d| d.shadow(p.control_shadow()));
+        .bg(rgb(if on { p.on_accent } else { off_thumb }))
+        .when(!p.high_contrast, |d| d.shadow(p.control_shadow()));
     div()
         .flex()
         .w(px(40.))
         .h(px(20.))
         .items_center()
-        .px(px(3.))
+        .px(px(2.5))
         .rounded_full()
         .border_1()
-        .border_color(rgb(if on { p.accent } else { p.muted }))
+        .border_color(rgb(if on {
+            p.accent
+        } else if p.high_contrast {
+            p.stroke
+        } else {
+            p.muted
+        }))
         .bg(rgb(if on { p.accent } else { p.surface_alt }))
         .when(on, |d| d.justify_end())
         .child(thumb)
@@ -884,6 +947,12 @@ fn paint_day_segment(
     );
 }
 
+fn local_hhmm(now: &ZonedDateTime, stamp: Option<i64>) -> Option<String> {
+    let ts = Timestamp::from_second(stamp?).ok()?;
+    let dt = now.time_zone().to_datetime(ts);
+    Some(format!("{:02}:{:02}", dt.hour(), dt.minute()))
+}
+
 /// Compact 24-hour visual schedule strip showing day/night split, transition pips,
 /// and current time indicator (or conflict highlight).
 pub fn schedule_strip(
@@ -896,6 +965,8 @@ pub fn schedule_strip(
 ) -> Div {
     let rise = sc.today[0].map(|t| stamp_fraction(now, t));
     let set = sc.today[1].map(|t| stamp_fraction(now, t));
+    let rise_hhmm = (!clash).then(|| local_hhmm(now, sc.today[0])).flatten();
+    let set_hhmm = (!clash).then(|| local_hhmm(now, sc.today[1])).flatten();
     let now_frac = stamp_fraction(now, now.timestamp().as_second());
     let intervals = if clash {
         vec![]
@@ -944,8 +1015,54 @@ pub fn schedule_strip(
                         r,
                     );
                 }
+                if !p.high_contrast {
+                    // Top specular sheen for glass-like depth.
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(point(start, track_y), size(width, track_h * 0.45)),
+                            rgba(0xffffff12),
+                        )
+                        .corner_radii(Corners {
+                            top_left: r,
+                            top_right: r,
+                            bottom_left: px(0.),
+                            bottom_right: px(0.),
+                        }),
+                    );
+                    for (idx, boundary) in [rise, set].into_iter().enumerate() {
+                        let Some(boundary) = boundary else { continue };
+                        let bx = start + width * boundary;
+                        let glow = if idx == 0 { 0xffe49e54 } else { 0xa4bcff54 };
+                        let core = if idx == 0 { 0xfff8dc } else { 0xe8efff };
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(point(bx - px(4.), track_y), size(px(8.), px(8.))),
+                                rgba(glow),
+                            )
+                            .corner_radii(px(4.)),
+                        );
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(bx - px(1.8), track_y + px(2.2)),
+                                    size(px(3.6), px(3.6)),
+                                ),
+                                rgb(core),
+                            )
+                            .corner_radii(px(1.8)),
+                        );
+                    }
+                }
             } else {
                 window.paint_quad(fill(full, rgb(p.track)).corner_radii(r));
+            }
+            // Quarter-day reference ticks along the bottom edge.
+            for q in [0.25f32, 0.5, 0.75] {
+                let qx = start + width * q;
+                window.paint_quad(fill(
+                    Bounds::new(point(qx, track_y + track_h + px(1.5)), size(px(1.), px(2.))),
+                    rgb(p.stroke_subtle),
+                ));
             }
             window.paint_quad(
                 outline(
@@ -955,9 +1072,19 @@ pub fn schedule_strip(
                 )
                 .corner_radii(r),
             );
-            // Current time marker pip.
+            // Current time marker pip with soft halo.
             let cx = start + width * now_frac;
             let cy = track_y + track_h * 0.5;
+            if !p.high_contrast {
+                let halo = (p.accent << 8) | if p.is_dark { 0x3c } else { 0x2a };
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(cx - px(7.), cy - px(7.)), size(px(14.), px(14.))),
+                        rgba(halo),
+                    )
+                    .corner_radii(px(7.)),
+                );
+            }
             for (rad, col_rgb) in [(5.2, p.surface), (3.4, p.accent)] {
                 window.paint_quad(
                     fill(
@@ -973,30 +1100,68 @@ pub fn schedule_strip(
         },
     )
     .w_full()
-    .h(px(14.));
+    .h(px(15.));
+    let center_legend = if clash {
+        row().gap(px(5.)).child(
+            div()
+                .text_color(rgb(p.danger))
+                .font_weight(FontWeight::MEDIUM)
+                .child("时段冲突，请调整"),
+        )
+    } else {
+        row()
+            .gap(px(12.))
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(p.amber)))
+                    .child(day_label)
+                    .when_some(rise_hhmm, |r, hhmm| {
+                        r.child(
+                            div()
+                                .font_family("Segoe UI")
+                                .font_features(tabular_nums())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.ink))
+                                .child(hhmm),
+                        )
+                    }),
+            )
+            .child(
+                row()
+                    .gap(px(4.))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(p.night)))
+                    .child(night_label)
+                    .when_some(set_hhmm, |r, hhmm| {
+                        r.child(
+                            div()
+                                .font_family("Segoe UI")
+                                .font_features(tabular_nums())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.ink))
+                                .child(hhmm),
+                        )
+                    }),
+            )
+    };
     let legend = row()
         .justify_between()
         .px(px(4.))
         .text_size(px(11.))
         .text_color(rgb(p.muted))
-        .child(div().font_family("Segoe UI").child("00:00"))
         .child(
-            row()
-                .gap(px(12.))
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(div().size(px(6.)).rounded_full().bg(rgb(p.amber)))
-                        .child(day_label),
-                )
-                .child(
-                    row()
-                        .gap(px(4.))
-                        .child(div().size(px(6.)).rounded_full().bg(rgb(p.night)))
-                        .child(night_label),
-                ),
+            div()
+                .font_family("Segoe UI")
+                .font_features(tabular_nums())
+                .child("00:00"),
         )
-        .child(div().font_family("Segoe UI").child("24:00"));
+        .child(center_legend)
+        .child(
+            div()
+                .font_family("Segoe UI")
+                .font_features(tabular_nums())
+                .child("24:00"),
+        );
     col().gap(px(2.)).child(bar).child(legend)
 }
 
@@ -1050,6 +1215,21 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
                     px(6.),
                 );
             }
+            if known && !p.high_contrast {
+                // Subtle top inner highlight for tactile glass-like depth.
+                window.paint_quad(
+                    fill(
+                        Bounds::new(point(start, track_y), size(width, track_h * 0.45)),
+                        rgba(0xffffff16),
+                    )
+                    .corner_radii(Corners {
+                        top_left: px(6.),
+                        top_right: px(6.),
+                        bottom_left: px(0.),
+                        bottom_right: px(0.),
+                    }),
+                );
+            }
             // Subtle inlaid rim around the daylight track.
             window.paint_quad(
                 outline(
@@ -1059,13 +1239,22 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
                 )
                 .corner_radii(px(6.)),
             );
-            // Subtle terminator highlights at sunrise / sunset boundaries.
+            // Subtle terminator highlights and ruler guide pins at sunrise / sunset boundaries.
             if !p.high_contrast {
                 for (idx, boundary) in [rise, set].into_iter().enumerate() {
                     let Some(boundary) = boundary else { continue };
                     let bx = start + width * boundary;
                     let glow = if idx == 0 { 0xffe49e58 } else { 0xa4bcff58 };
                     let core = if idx == 0 { 0xfff8dc } else { 0xe8efff };
+                    let guide = if idx == 0 {
+                        (p.amber << 8) | if p.is_dark { 0x64 } else { 0x52 }
+                    } else {
+                        (p.night << 8) | if p.is_dark { 0x68 } else { 0x54 }
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(point(bx - px(0.5), top + px(21.)), size(px(1.), px(5.))),
+                        rgba(guide),
+                    ));
                     window.paint_quad(
                         fill(
                             Bounds::new(point(bx - px(6.), track_y), size(px(12.), px(12.))),
@@ -1139,6 +1328,7 @@ pub fn daylight(sc: &Schedule, now: &ZonedDateTime, p: Palette) -> Div {
         .h(px(16.))
         .px(px(10.))
         .font_family("Segoe UI")
+        .font_features(tabular_nums())
         .text_size(px(11.5))
         .text_color(rgb(p.muted))
         .child(

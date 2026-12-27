@@ -72,6 +72,30 @@ fn format_unsaved_scope(pages: &[&'static str]) -> String {
     }
 }
 
+fn format_uptime(started: i64, now: i64) -> Option<String> {
+    if started <= 0 || now < started {
+        return None;
+    }
+    let mins = (now - started) / 60;
+    if mins < 1 {
+        return Some("已运行 <1 分钟".into());
+    }
+    let days = mins / 1440;
+    let hours = (mins % 1440) / 60;
+    let rem_mins = mins % 60;
+    Some(if days > 0 && hours > 0 {
+        format!("已运行 {days} 天 {hours} 小时")
+    } else if days > 0 {
+        format!("已运行 {days} 天")
+    } else if hours > 0 && rem_mins > 0 {
+        format!("已运行 {hours} 小时 {rem_mins} 分")
+    } else if hours > 0 {
+        format!("已运行 {hours} 小时")
+    } else {
+        format!("已运行 {rem_mins} 分钟")
+    })
+}
+
 impl Panel {
     pub(super) fn dirty_pages(&self, cx: &App) -> Vec<&'static str> {
         let mut names = Vec::new();
@@ -351,24 +375,34 @@ impl Panel {
                     .child(p.rule())
                     .child(
                         row()
-                            .justify_end()
+                            .justify_between()
                             .gap(px(8.))
-                            .child(self.btn_styled(
-                                "取消",
-                                Action::Cancel,
-                                modal_button_style(false, question),
-                                false,
-                                false,
-                                cx,
-                            ))
-                            .child(self.btn_styled(
-                                action,
-                                Action::Accept,
-                                modal_button_style(true, question),
-                                false,
-                                false,
-                                cx,
-                            )),
+                            .child(
+                                row()
+                                    .gap(px(5.))
+                                    .child(p.kbd_hint("Esc"))
+                                    .child(p.hint("取消").text_size(px(12.))),
+                            )
+                            .child(
+                                row()
+                                    .gap(px(8.))
+                                    .child(self.btn_styled(
+                                        "取消",
+                                        Action::Cancel,
+                                        modal_button_style(false, question),
+                                        false,
+                                        false,
+                                        cx,
+                                    ))
+                                    .child(self.btn_styled(
+                                        action,
+                                        Action::Accept,
+                                        modal_button_style(true, question),
+                                        false,
+                                        false,
+                                        cx,
+                                    )),
+                            ),
                     ),
             )
     }
@@ -536,6 +570,11 @@ impl Panel {
             health_row =
                 health_row.child(p.dot_badge(p.danger_soft, p.danger, "配置或记录读写异常"));
         }
+        let now_sec = Timestamp::now().as_second();
+        let uptime = self
+            .connected
+            .then(|| format_uptime(v.started, now_sec))
+            .flatten();
         body = body.child(
             p.card()
                 .child(
@@ -544,9 +583,13 @@ impl Panel {
                             row()
                                 .gap(px(8.))
                                 .child(p.heading_tinted('\u{e9d9}', status, icon_bg, icon_fg))
-                                .child(
-                                    p.soft_pill(format!("启动于 {}", time(Some(v.started), true))),
-                                ),
+                                .when(v.started > 0, |r| {
+                                    r.child(p.soft_pill(format!(
+                                        "启动于 {}",
+                                        time(Some(v.started), true)
+                                    )))
+                                })
+                                .when_some(uptime, |r, up| r.child(p.soft_pill(up))),
                         )
                         .child(actions),
                 )
@@ -623,6 +666,7 @@ impl Panel {
                     .child(
                         row().justify_between().child(p.hint("最近成功切换")).child(
                             div()
+                                .font_features(tabular_nums())
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(last),
@@ -631,6 +675,7 @@ impl Panel {
                     .child(
                         row().justify_between().child(p.hint("下次计划")).child(
                             div()
+                                .font_features(tabular_nums())
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(reason),
@@ -718,6 +763,7 @@ impl Panel {
                                     .child(
                                         div()
                                             .font_family("Segoe UI")
+                                            .font_features(tabular_nums())
                                             .text_size(px(15.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(p.accent))
@@ -737,6 +783,7 @@ impl Panel {
                 })
                 .child(
                     p.hint(label)
+                        .font_features(tabular_nums())
                         .when(sample_err, |d| d.text_color(rgb(p.danger))),
                 ),
         )
@@ -818,7 +865,7 @@ impl Panel {
 }
 #[cfg(test)]
 mod tests {
-    use super::{fit, format_unsaved_scope, px, size};
+    use super::{fit, format_unsaved_scope, format_uptime, px, size};
     #[test]
     fn smaller_work_areas_reduce_initial_size_and_minimum() {
         let (s, min) = fit(size(px(650.), px(445.)));
@@ -840,6 +887,21 @@ mod tests {
         assert_eq!(
             format_unsaved_scope(&["颜色模式", "屏幕亮度", "待机设置"]),
             "「颜色模式」「屏幕亮度」等 3 项有未保存草稿，"
+        );
+        assert_eq!(format_uptime(0, 100), None);
+        assert_eq!(format_uptime(200, 100), None);
+        assert_eq!(format_uptime(100, 130).as_deref(), Some("已运行 <1 分钟"));
+        assert_eq!(
+            format_uptime(100, 100 + 25 * 60).as_deref(),
+            Some("已运行 25 分钟")
+        );
+        assert_eq!(
+            format_uptime(100, 100 + 3 * 3600 + 12 * 60).as_deref(),
+            Some("已运行 3 小时 12 分")
+        );
+        assert_eq!(
+            format_uptime(100, 100 + 2 * 86400 + 5 * 3600).as_deref(),
+            Some("已运行 2 天 5 小时")
         );
     }
 }

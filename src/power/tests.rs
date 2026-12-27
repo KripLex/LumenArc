@@ -1348,35 +1348,69 @@ fn unchanged_inputs_share_profiles_and_pause_suppresses_only_routine_ticks() {
     for i in 0..MAX_SAVED_SCREENS {
         rules.screens.insert(format!("screen-{i}"), [65; 4]);
     }
-    worker.update(&rules, &versions, None, false, Action::Update, true);
+    let request = |action, tick| Request {
+        action,
+        tick,
+        scan: crate::diagnostics::ScanInfo::new(crate::diagnostics::ScanSource::ScanPower),
+    };
+    worker.update(
+        &rules,
+        &versions,
+        None,
+        false,
+        request(Action::Update, true),
+    );
     let first = rx.try_recv().unwrap();
-    worker.update(&rules, &versions, None, false, Action::Update, false);
+    worker.update(
+        &rules,
+        &versions,
+        None,
+        false,
+        request(Action::Update, false),
+    );
     assert!(rx.try_recv().is_err());
-    worker.update(&rules, &versions, None, false, Action::Update, true);
+    worker.update(
+        &rules,
+        &versions,
+        None,
+        false,
+        request(Action::Update, true),
+    );
     assert!(Arc::ptr_eq(&first.input, &rx.try_recv().unwrap().input));
-    worker.update(&rules, &versions, None, true, Action::Update, false);
+    worker.update(
+        &rules,
+        &versions,
+        None,
+        true,
+        request(Action::Update, false),
+    );
     let paused = rx.try_recv().unwrap();
     assert!(paused.input.paused);
     for _ in 0..10 {
-        worker.update(&rules, &versions, None, true, Action::Update, true);
+        worker.update(&rules, &versions, None, true, request(Action::Update, true));
     }
     assert!(rx.try_recv().is_err());
-    worker.update(&rules, &versions, None, true, Action::Scan, false);
+    worker.update(&rules, &versions, None, true, request(Action::Scan, false));
     assert!(Arc::ptr_eq(&paused.input, &rx.try_recv().unwrap().input));
     worker.update(
         &rules,
         &versions,
         None,
         true,
-        Action::Restore(1, None),
-        false,
+        request(Action::Restore(1, None), false),
     );
     assert!(matches!(
         rx.try_recv().unwrap().action,
         Action::Restore(1, None)
     ));
     rules.brightness[0] = 21;
-    worker.update(&rules, &versions, None, false, Action::Resume, false);
+    worker.update(
+        &rules,
+        &versions,
+        None,
+        false,
+        request(Action::Resume, false),
+    );
     let resumed = rx.try_recv().unwrap();
     assert!(!resumed.input.paused);
     assert_eq!(resumed.input.rules.brightness[0], 21);

@@ -1,11 +1,16 @@
 use crate::activity::{Change, Journal, Source, Target};
-use crate::diagnostics::Event;
+use crate::diagnostics::{Event, ScanInfo, ScanSource};
 use crate::location::{Job, Outcome};
 use crate::startup::startup;
 use crate::{core::*, ipc::*, native::*, *};
 use anyhow::{Result, ensure};
 use jiff::{Timestamp, ZonedDateTime};
-use std::{fs, io::Write, sync::mpsc::*, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    sync::mpsc::*,
+    time::{Duration, Instant},
+};
 const LOG_LIMIT: u64 = 512 * 1024;
 const CURRENT_LOG: &str = "lumenarc.log";
 const PREVIOUS_LOG: &str = "previous.log";
@@ -305,6 +310,73 @@ fn load<T: Default>(
     }
     T::default()
 }
+// Only topology notifications wait. An uninterrupted stream still gets
+// a fresh snapshot every three seconds, even with a busy command queue.
+struct HardwareBurst {
+    first: Instant,
+    last: Instant,
+    scan: ScanInfo,
+}
+impl HardwareBurst {
+    fn push(pending: &mut Option<Self>, source: ScanSource, now: Instant) {
+        let burst = pending.get_or_insert_with(|| Self {
+            first: now,
+            last: now,
+            scan: ScanInfo::new(source),
+        });
+        burst.last = now;
+        if source != burst.scan.source {
+            burst.scan.source = ScanSource::Topology;
+        }
+        let count = if source == ScanSource::DisplayChange {
+            &mut burst.scan.display_changes
+        } else {
+            &mut burst.scan.device_changes
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn remaining(&self, now: Instant) -> Duration {
+        let due = (self.last + Duration::from_millis(750)).min(self.first + Duration::from_secs(3));
+        due.saturating_duration_since(now)
+    }
+}
+
+#[test]
+fn hardware_burst_waits_for_quiet_but_never_beyond_three_seconds() {
+    let start = Instant::now();
+    let mut pending = None;
+    HardwareBurst::push(&mut pending, ScanSource::DeviceChange, start);
+    let later = start + Duration::from_millis(700);
+    HardwareBurst::push(&mut pending, ScanSource::DisplayChange, later);
+    let burst = pending.as_ref().unwrap();
+    assert_eq!(burst.remaining(later), Duration::from_millis(750));
+    assert_eq!(burst.scan.source, ScanSource::Topology);
+    for ms in [1400, 2100, 2800] {
+        HardwareBurst::push(
+            &mut pending,
+            ScanSource::DeviceChange,
+            start + Duration::from_millis(ms),
+        );
+    }
+    let burst = pending.unwrap();
+    assert_eq!(
+        burst.remaining(start + Duration::from_millis(2800)),
+        Duration::from_millis(200)
+    );
+    assert!(burst.remaining(start + Duration::from_secs(3)).is_zero());
+    assert_eq!(
+        (burst.scan.device_changes, burst.scan.display_changes),
+        (4, 1)
+    );
+}
+
+const UI_STAGES: [(u64, Event); 3] = [
+    (120, Event::UiSettled120s),
+    (180, Event::UiSettled180s),
+    (300, Event::UiSettled300s),
+];
+
 pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut bad = false;
     let mut read_only = false;
@@ -398,7 +470,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
     let mut ui_settle = None;
     let mut ui_request = 0_u64;
     let mut dashboard_scan = None;
-    const UI_SETTLE: Duration = Duration::from_secs(120);
+    let mut hardware: Option<HardwareBurst> = None;
     const DASHBOARD_TTL: Duration = Duration::from_secs(60);
     let mut errors: [Option<String>; 2] = [None, None];
     let mut journal = Journal::load();
@@ -453,10 +525,27 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         samples.start("host", started, Event::HostStart)
     }
     loop {
-        let (cmd, mut reply) = match rx.recv_timeout(wait) {
-            Ok(x) => x,
-            Err(RecvTimeoutError::Timeout) => (Cmd::Recheck, None),
-            _ => break,
+        let due = hardware
+            .as_ref()
+            .is_some_and(|burst| burst.remaining(Instant::now()).is_zero());
+        let (cmd, mut reply) = if due {
+            (Cmd::PowerChange(true, None), None)
+        } else {
+            match rx.recv_timeout(wait) {
+                Ok(x) => x,
+                Err(RecvTimeoutError::Timeout) => (Cmd::Recheck, None),
+                _ => break,
+            }
+        };
+        let cmd = if let Cmd::HardwareChange(source) = cmd {
+            HardwareBurst::push(&mut hardware, source, Instant::now());
+            dashboard_scan = None;
+            if let Some(pending) = &mut removal {
+                pending.invalidated = true;
+            }
+            Cmd::Get
+        } else {
+            cmd
         };
         if sandbox()
             && matches!(
@@ -592,13 +681,25 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         );
         let request_geo = matches!(cmd, Cmd::Locate);
         let importing = matches!(cmd, Cmd::Import(_));
+        let mut scan = ScanInfo::new(match cmd {
+            Cmd::OpenDashboard => ScanSource::Dashboard,
+            Cmd::ScanPower => ScanSource::ScanPower,
+            Cmd::EnsurePowerScan => ScanSource::Reconnect,
+            Cmd::ShowPower | Cmd::ShowSection(_) => ScanSource::Section,
+            Cmd::ReviewSafety | Cmd::Safety(_) => ScanSource::Safety,
+            Cmd::SaveScreens(..) | Cmd::VerifiedScreens(_) => ScanSource::ScreenValidation,
+            Cmd::RestorePower(_) | Cmd::RestoreChecked(..) => ScanSource::Restore,
+            Cmd::PowerChange(true, _) => ScanSource::Resume,
+            Cmd::PowerChange(false, _) => ScanSource::SupplyChange,
+            _ => ScanSource::SupplyDetected,
+        });
         let stale_message = "显示器列表已变化，请重新检测并核对屏幕配置后保存";
         let cmd = match cmd {
             Cmd::UiClosed => {
                 if cfg.sampling {
                     ui_request = ui_request.wrapping_add(1);
                     samples.event("host", 0, Event::UiClosed, Some(ui_request));
-                    ui_settle = Some((std::time::Instant::now(), ui_request));
+                    ui_settle = Some((Instant::now(), ui_request, 0usize));
                 }
                 Cmd::Get
             }
@@ -652,7 +753,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                     .peekable();
                 let deleting = removed.peek().is_some();
                 let source = if deleting { power::supply() } else { power.ac };
-                if !power.screens_scanned
+                if hardware.is_some()
+                    || !power.screens_scanned
                     || removal.is_some()
                     || power.scan_request != power_worker.scan_request
                     || generation != power.discovery
@@ -771,6 +873,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 if let Some(rank) = power.screen_rank(id)
                     && !read_only
                     && !power.pending[0]
+                    && hardware.is_none()
                     && power.discovery == discovery
                     && !power.incomplete
                 {
@@ -791,6 +894,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 if let Some(rank) = power.screen_rank(&id)
                     && !read_only
                     && !power.pending[0]
+                    && hardware.is_none()
                     && power.discovery == discovery
                     && !power.incomplete
                 {
@@ -1279,6 +1383,24 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 // arrives before the hardware worker has calculated its successor.
                 power_event = power_event.filter(|due| *due > t);
             }
+            // A user scan, supply transition or resume can satisfy a pending
+            // burst early. Never replace the action or lose its supply edges.
+            if (power_action.full_scan() || scan.source == ScanSource::Resume)
+                && let Some(burst) = hardware.take()
+            {
+                if due {
+                    scan = burst.scan;
+                } else {
+                    scan.merge_counts(burst.scan);
+                    if !matches!(
+                        scan.source,
+                        ScanSource::Resume | ScanSource::ScanPower | ScanSource::Dashboard
+                    ) {
+                        adapters.refresh();
+                        display.changed();
+                    }
+                }
+            }
             scanned |= matches!(power_action, power::Action::Scan);
             let power_paused = state.paused || read_only;
             power_worker.update(
@@ -1286,8 +1408,11 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 &screen_versions,
                 cfg.pos(&state),
                 power_paused,
-                power_action,
-                tick,
+                power::Request {
+                    action: power_action,
+                    tick,
+                    scan,
+                },
             );
             if !power_paused && cfg.power.enabled.contains(&true) {
                 next = next.min(power_due);
@@ -1321,12 +1446,20 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 theme_settle = Some((start, id, Event::ThemeSettled60s));
             }
         }
-        if let Some((start, id)) = ui_settle
-            && start.elapsed() >= UI_SETTLE
-        {
-            ui_settle = None;
-            if !quit && unsafe { crate::shell::settings_window() }.is_none() {
-                samples.event("host", 0, Event::UiSettled120s, Some(id));
+        if let Some((start, id, next_stage)) = ui_settle {
+            let elapsed = start.elapsed().as_secs();
+            // After sleep record only the most recent elapsed stage.
+            if let Some(stage) = (next_stage..UI_STAGES.len())
+                .rev()
+                .find(|&i| elapsed >= UI_STAGES[i].0)
+            {
+                ui_settle = None;
+                if !quit && unsafe { crate::shell::settings_window() }.is_none() {
+                    samples.event("host", 0, UI_STAGES[stage].1, Some(id));
+                    if stage + 1 < UI_STAGES.len() {
+                        ui_settle = Some((start, id, stage + 1));
+                    }
+                }
             }
         }
         // UpdateExit already required an idle worker, including its reports.
@@ -1525,8 +1658,12 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                 .saturating_sub(jiff::Timestamp::now().as_millisecond())
                 .max(1) as u64,
         );
-        if let Some((start, _)) = ui_settle {
-            wait = wait.min(UI_SETTLE.saturating_sub(start.elapsed()));
+        if let Some(burst) = &hardware {
+            wait = wait.min(burst.remaining(Instant::now()));
+        }
+        if let Some((start, _, stage)) = ui_settle {
+            wait =
+                wait.min(Duration::from_secs(UI_STAGES[stage].0).saturating_sub(start.elapsed()));
         }
         if let Some((start, _, stage)) = theme_settle {
             let seconds = if stage == Event::ThemeSettled { 10 } else { 60 };

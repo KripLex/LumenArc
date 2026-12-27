@@ -16,7 +16,8 @@ impl Panel {
                     seconds == settings.seconds,
                     cx,
                 )
-                .font_family("Segoe UI"),
+                .font_family("Segoe UI")
+                .font_features(tabular_nums()),
             );
         }
         let mut card = p

@@ -117,17 +117,19 @@ impl Panel {
         } else {
             NavBadge::None
         };
+        let bright_tip = badge_tooltip(bright_badge).map(|tip| format!("{tip} · Alt+←"));
+        let refresh_tip = badge_tooltip(refresh_badge).map(|tip| format!("{tip} · Alt+→"));
         let bright = self
             .segment_btn("屏幕亮度", Action::DisplayTab(false), !self.rates_tab, cx)
             .when_some(tab_dot(bright_badge, p), |b, dot| b.child(dot))
-            .when_some(badge_tooltip(bright_badge), |b, tip| {
-                b.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .when_some(bright_tip, |b, tip| {
+                b.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             });
         let refresh = self
             .segment_btn("屏幕刷新率", Action::DisplayTab(true), self.rates_tab, cx)
             .when_some(tab_dot(refresh_badge, p), |b, dot| b.child(dot))
-            .when_some(badge_tooltip(refresh_badge), |b, tip| {
-                b.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .when_some(refresh_tip, |b, tip| {
+                b.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             });
         p.group().child(bright).child(refresh)
     }
@@ -346,7 +348,8 @@ impl Panel {
                         value == m.mhz,
                         cx,
                     )
-                    .font_family("Segoe UI"),
+                    .font_family("Segoe UI")
+                    .font_features(tabular_nums()),
                 );
             }
             card = card.child(p.rule()).child(
@@ -389,9 +392,11 @@ impl Panel {
             );
             if mode != 0 {
                 let mut plan_box = p.inset_panel().gap(px(10.));
+                let mut active_period = None;
                 if mode == 1 || mode == 2 {
                     let fixed = mode == 1;
                     let sc = schedule(&now, r.plan, pos);
+                    active_period = sc.current;
                     let time_clash = sc.clash || (fixed && r.plan.times[0] == r.plan.times[1]);
                     let k_read = key.clone();
                     let k_write = key.clone();
@@ -475,11 +480,16 @@ impl Panel {
                                 .text_color(rgb(p.danger)),
                         );
                     } else if let Some((t, _)) = sc.next {
-                        plan_box = plan_box.child(
-                            row()
-                                .gap(px(8.))
-                                .child(p.muted_badge(format!("下次切换 {}", time(Some(t), true)))),
-                        );
+                        let mut meta = row()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(p.muted_badge(format!("下次切换 {}", time(Some(t), true))));
+                        if mode == 2 {
+                            meta = meta.child(
+                                p.hint("正数延后，负数提前（±120 分钟）").text_size(px(12.)),
+                            );
+                        }
+                        plan_box = plan_box.child(meta);
                     }
                     plan_box = plan_box.child(p.rule());
                 } else if mode == 3 {
@@ -552,11 +562,14 @@ impl Panel {
                                 .child(div().text_color(rgb(tint)).child(glyph(sym, 13.)))
                                 .child(p.hint(period));
                         }
-                        if is_active_supply && j == 0 {
+                        let is_active_slot =
+                            is_active_supply && (mode == 3 || active_period == Some(j == 0));
+                        if is_active_slot || (is_active_supply && active_period.is_none() && j == 0)
+                        {
                             left = left.child(
                                 p.badge(supply_soft, supply_tint, "当前")
                                     .px(px(6.))
-                                    .py(px(1.))
+                                    .py(px(0.5))
                                     .text_size(px(10.5)),
                             );
                         }
@@ -566,7 +579,8 @@ impl Panel {
                             new.rates[s][j] = val;
                             choices = choices.child(
                                 self.segment_btn(hz(val), edit_rule(new), val == r.rates[s][j], cx)
-                                    .font_family("Segoe UI"),
+                                    .font_family("Segoe UI")
+                                    .font_features(tabular_nums()),
                             );
                         }
                         let mut right = row().gap(px(8.));

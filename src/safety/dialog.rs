@@ -316,9 +316,9 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
 
     let card_rect = RECT {
         left: pad,
-        top: st.px(56),
+        top: st.px(54),
         right: w - pad,
-        bottom: st.px(108),
+        bottom: st.px(112),
     };
     fill_round_rect(
         mem_dc,
@@ -330,23 +330,54 @@ unsafe fn paint(hwnd: HWND, st: &mut State) {
     );
     let mid_x = (card_rect.left + card_rect.right) / 2;
     let arrow_half = st.px(22);
+    let cap_top = card_rect.top + st.px(6);
+    let cap_bottom = card_rect.top + st.px(22);
+    let val_top = card_rect.top + st.px(20);
+    let from_cap_rect = RECT {
+        left: card_rect.left + st.px(12),
+        top: cap_top,
+        right: mid_x - arrow_half,
+        bottom: cap_bottom,
+    };
+    let to_cap_rect = RECT {
+        left: mid_x + arrow_half,
+        top: cap_top,
+        right: card_rect.right - st.px(12),
+        bottom: cap_bottom,
+    };
+    draw_text(
+        mem_dc,
+        "原设置",
+        from_cap_rect,
+        st.font_body,
+        p.muted,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    draw_text(
+        mem_dc,
+        "试用新值",
+        to_cap_rect,
+        st.font_body,
+        if urgent { p.amber } else { p.muted },
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
     let from_rect = RECT {
         left: card_rect.left + st.px(12),
-        top: card_rect.top,
+        top: val_top,
         right: mid_x - arrow_half,
-        bottom: card_rect.bottom,
+        bottom: card_rect.bottom - st.px(4),
     };
     let arrow_rect = RECT {
         left: mid_x - arrow_half,
-        top: card_rect.top,
+        top: val_top,
         right: mid_x + arrow_half,
-        bottom: card_rect.bottom,
+        bottom: card_rect.bottom - st.px(4),
     };
     let to_rect = RECT {
         left: mid_x + arrow_half,
-        top: card_rect.top,
+        top: val_top,
         right: card_rect.right - st.px(12),
-        bottom: card_rect.bottom,
+        bottom: card_rect.bottom - st.px(4),
     };
     draw_text(
         mem_dc,
@@ -913,7 +944,7 @@ pub(super) fn show(parameter: &str, from: String, to: String, seconds: u8) -> bo
         SetForegroundWindow(hwnd);
         // The window timer only drives repaint. Bound every wait and check
         // the deadline between messages even when WM_TIMER is starved.
-        let timer = SetTimer(hwnd, TIMER_ID, 100, None);
+        let timer = SetTimer(hwnd, TIMER_ID, 33, None);
         if !pump_until(deadline, timer) {
             return false;
         }

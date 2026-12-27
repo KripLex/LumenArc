@@ -349,6 +349,8 @@ pub(super) fn sync_theme(dark: bool, backdrop: crate::shell::BackdropState, cx: 
         theme.primary = rgb(p.accent).into();
         theme.primary_hover = rgb(p.pressed).into();
         theme.primary_foreground = rgb(p.on_accent).into();
+        theme.danger = rgb(p.danger).into();
+        theme.danger_foreground = rgb(p.on_accent).into();
         theme.slider_bar = rgb(p.accent).into();
         theme.slider_thumb = rgb(if dark { 0xf4f6fa } else { 0xffffff }).into();
         theme.caret = rgb(p.accent).into();
@@ -571,6 +573,22 @@ pub(super) fn step_clock_part(current: i32, part: usize, delta: i32) -> (i32, i3
     (stepped, next)
 }
 
+pub(super) fn bound_clock_part(current: i32, part: usize, to_end: bool) -> (i32, i32) {
+    let target = if !to_end {
+        0
+    } else if part == 0 {
+        23
+    } else {
+        59
+    };
+    let next = if part == 0 {
+        target * 60 + current % 60
+    } else {
+        current / 60 * 60 + target
+    };
+    (target, next)
+}
+
 pub(super) fn clock_popover(
     opts: ClockOptions,
     state: ClockState,
@@ -634,6 +652,7 @@ pub(super) fn clock_popover(
                         .border_color(rgb(if active { p.accent } else { p.stroke_subtle }))
                         .cursor_pointer()
                         .font_family("Segoe UI")
+                        .font_features(tabular_nums())
                         .text_size(px(11.5))
                         .bg(rgb(if active { p.accent } else { p.surface_alt }))
                         .text_color(rgb(if active { p.on_accent } else { p.muted }))
@@ -735,6 +754,14 @@ pub(super) fn clock_popover(
                                 scroll_key.scroll_to_top_of_item((stepped - 2).max(0) as usize);
                                 cx.notify();
                             }
+                            "home" | "end" => {
+                                cx.stop_propagation();
+                                let to_end = e.keystroke.key.as_str() == "end";
+                                let (target, next) = bound_clock_part(read_key(cx), part, to_end);
+                                on_pick_key(next, w, cx);
+                                scroll_key.scroll_to_top_of_item((target - 2).max(0) as usize);
+                                cx.notify();
+                            }
                             key if (key == "right" && part == 0)
                                 || (key == "left" && part == 1) =>
                             {
@@ -776,6 +803,7 @@ pub(super) fn clock_popover(
                             .cursor_pointer()
                             .rounded(px(5.))
                             .font_family("Segoe UI")
+                            .font_features(tabular_nums())
                             .text_color(rgb(p.ink))
                             .hover(move |d| d.bg(rgb(if selected { p.pressed } else { p.hover })))
                             .when(selected, |d| {
@@ -814,6 +842,7 @@ pub(super) fn clock_popover(
                 )
             }
             col()
+                .p(px(2.))
                 .gap(px(6.))
                 .child(
                     row()
@@ -823,7 +852,8 @@ pub(super) fn clock_popover(
                         .child(
                             div()
                                 .font_family("Segoe UI")
-                                .text_size(px(15.5))
+                                .font_features(tabular_nums())
+                                .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(p.ink))
                                 .child(format!("{hour:02}:{minute:02}")),
@@ -838,7 +868,7 @@ pub(super) fn clock_popover(
                         .pt(px(2.))
                         .text_size(px(11.))
                         .text_color(rgb(p.muted))
-                        .child("↑↓ 调整 · ←→ 切列 · Enter 确认"),
+                        .child("↑↓ / Home / End 调整 · ←→ 切列 · Enter 确认"),
                 )
                 .focus_trap(("clock-trap", id), &scope)
         })
@@ -953,5 +983,18 @@ mod tests {
         assert_eq!(step_clock_part(23 * 60 + 45, 0, 1), (0, 45));
         assert_eq!(step_clock_part(7 * 60, 1, -1), (59, 7 * 60 + 59));
         assert_eq!(step_clock_part(7 * 60 + 55, 1, 15), (10, 7 * 60 + 10));
+        assert_eq!(super::bound_clock_part(14 * 60 + 28, 0, false), (0, 28));
+        assert_eq!(
+            super::bound_clock_part(14 * 60 + 28, 0, true),
+            (23, 23 * 60 + 28)
+        );
+        assert_eq!(
+            super::bound_clock_part(14 * 60 + 28, 1, false),
+            (0, 14 * 60)
+        );
+        assert_eq!(
+            super::bound_clock_part(14 * 60 + 28, 1, true),
+            (59, 14 * 60 + 59)
+        );
     }
 }

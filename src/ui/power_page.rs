@@ -437,6 +437,7 @@ impl Panel {
                         .when_some(common, |d, t| {
                             d.child(
                                 p.hint(format!("更新于 {}", time(Some(t), false)))
+                                    .font_features(tabular_nums())
                                     .text_size(px(12.)),
                             )
                         })
@@ -457,32 +458,28 @@ impl Panel {
             let mut title = col()
                 .gap(px(2.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(page.title()));
-            let mut notes = vec![];
-            if state != "手动" && (state != "已暂停" || !v.state.paused) {
-                notes.push(state.to_string());
-            }
+            let mut notes = vec![state.to_string()];
             if common.is_none() && stamp.is_some() {
                 notes.push(time(stamp, false));
             }
-            if !notes.is_empty() {
-                let (dot_color, tint) = match state {
-                    "需检查" => (Some(p.danger), p.danger),
-                    "计划待检查" | "手动保持" | "已暂停" => (Some(p.amber), p.amber),
-                    "自动" => (Some(p.success), p.muted),
-                    _ => (None, p.muted),
-                };
-                let mut note_row = row().gap(px(4.5));
-                if let Some(dot) = dot_color {
-                    note_row =
-                        note_row.child(div().flex_none().size(px(5.)).rounded_full().bg(rgb(dot)));
-                }
-                note_row = note_row.child(
-                    p.hint(notes.join(" · "))
-                        .text_color(rgb(tint))
-                        .text_size(px(11.5)),
-                );
-                title = title.child(note_row);
+            let (dot_color, tint) = match state {
+                "需检查" => (Some(p.danger), p.danger),
+                "计划待检查" | "手动保持" | "已暂停" => (Some(p.amber), p.amber),
+                "自动" => (Some(p.success), p.muted),
+                _ => (Some(p.stroke), p.muted),
+            };
+            let mut note_row = row().gap(px(4.5));
+            if let Some(dot) = dot_color {
+                note_row =
+                    note_row.child(div().flex_none().size(px(5.)).rounded_full().bg(rgb(dot)));
             }
+            note_row = note_row.child(
+                p.hint(notes.join(" · "))
+                    .font_features(tabular_nums())
+                    .text_color(rgb(tint))
+                    .text_size(px(11.5)),
+            );
+            title = title.child(note_row);
             let label = row()
                 .flex_nowrap()
                 .gap(px(9.))
@@ -506,7 +503,7 @@ impl Panel {
                 .border_1()
                 .border_color(rgba(0))
                 .cursor_pointer()
-                .hover(move |d| d.bg(p.inset_bg()))
+                .hover(move |d| d.bg(p.inset_bg()).border_color(p.inset_border()))
                 .focusable()
                 .tab_stop(self.confirm.is_none())
                 .focus_visible(move |d| d.border_color(focus_ring))
@@ -880,6 +877,7 @@ impl Panel {
                                 div()
                                     .w(px(82.))
                                     .font_family("Segoe UI")
+                                    .font_features(tabular_nums())
                                     .text_size(px(12.5))
                                     .text_color(rgb(p.muted))
                                     .child(time(Some(entry.at), true)),
@@ -889,6 +887,7 @@ impl Panel {
                                     .gap(px(8.))
                                     .child(
                                         div()
+                                            .min_w(px(if self.compact { 82. } else { 110. }))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_size(px(13.5))
                                             .child(label),
@@ -898,12 +897,15 @@ impl Panel {
                                             .flex_nowrap()
                                             .gap(px(5.))
                                             .px(px(7.))
-                                            .py(px(1.))
+                                            .py(px(0.5))
                                             .rounded(px(5.))
                                             .bg(p.inset_bg())
+                                            .border_1()
+                                            .border_color(p.inset_border())
                                             .child(
                                                 div()
                                                     .font_family("Segoe UI")
+                                                    .font_features(tabular_nums())
                                                     .text_size(px(12.5))
                                                     .text_color(rgb(p.muted))
                                                     .child(before),
@@ -917,6 +919,7 @@ impl Panel {
                                             .child(
                                                 div()
                                                     .font_family("Segoe UI")
+                                                    .font_features(tabular_nums())
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(rgb(if entry.failed {
@@ -1235,6 +1238,8 @@ impl Panel {
         card = card.child(schedule_box);
         let ac_live = status.ac == Some(true);
         let dc_live = status.ac == Some(false);
+        let active_period = strip_sc.as_ref().and_then(|sc| sc.current);
+        let source_matches_live = status.ac.is_none_or(|ac| (e.source[g] == 0) == ac);
         let ac_bad = g == 1 && e.source_invalid(&status.unavailable, 0, cx);
         let dc_bad = g == 1 && e.source_invalid(&status.unavailable, 1, cx);
         let ac_dirty = self.supply_dirty(g, 0);
@@ -1344,6 +1349,7 @@ impl Panel {
                         }
                     }
                     let day = ["白天", "夜间"][j];
+                    let is_now_slot = source_matches_live && active_period == Some(j == 0);
                     let (sym, tint, badge_bg) = if j == 0 {
                         ('\u{e706}', p.amber, p.amber_soft)
                     } else {
@@ -1370,7 +1376,15 @@ impl Panel {
                                             .child(
                                                 div().text_color(rgb(tint)).child(glyph(sym, 13.5)),
                                             )
-                                            .child(p.hint(day)),
+                                            .child(p.hint(day))
+                                            .when(is_now_slot, |r| {
+                                                r.child(
+                                                    p.badge(badge_bg, tint, "当前")
+                                                        .px(px(5.5))
+                                                        .py(px(0.5))
+                                                        .text_size(px(10.5)),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         row()
@@ -1380,6 +1394,7 @@ impl Panel {
                                             .rounded(px(5.))
                                             .bg(rgba(pill_bg))
                                             .font_family("Segoe UI")
+                                            .font_features(tabular_nums())
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(pill_fg))
@@ -1530,7 +1545,7 @@ impl Panel {
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(px(112.))
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(p.muted))
@@ -1555,6 +1570,17 @@ impl Panel {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(p.muted))
                                                     .child("白天"),
+                                            )
+                                            .when(
+                                                source_matches_live && active_period == Some(true),
+                                                |r| {
+                                                    r.child(
+                                                        p.badge(p.amber_soft, p.amber, "当前")
+                                                            .px(px(5.5))
+                                                            .py(px(0.5))
+                                                            .text_size(px(10.5)),
+                                                    )
+                                                },
                                             ),
                                     )
                                     .child(
@@ -1573,6 +1599,17 @@ impl Panel {
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(p.muted))
                                                     .child("夜间"),
+                                            )
+                                            .when(
+                                                source_matches_live && active_period == Some(false),
+                                                |r| {
+                                                    r.child(
+                                                        p.badge(p.night_soft, p.night, "当前")
+                                                            .px(px(5.5))
+                                                            .py(px(0.5))
+                                                            .text_size(px(10.5)),
+                                                    )
+                                                },
                                             ),
                                     ),
                             ),
@@ -1630,6 +1667,7 @@ impl Panel {
                                 .w(px(60.))
                                 .whitespace_nowrap()
                                 .font_family("Segoe UI")
+                                .font_features(tabular_nums())
                                 .text_size(px(11.5))
                                 .when(is_short, |d| d.font_weight(FontWeight::MEDIUM))
                                 .text_color(rgb(if unavailable || bad_duration {
@@ -1645,17 +1683,27 @@ impl Panel {
                         );
                     fields = fields.child(cell);
                 }
+                let timeout_icon = ['\u{e7f4}', '\u{e708}', '\u{e823}'][i];
+                let timeout_label = row()
+                    .flex_nowrap()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_color(rgb(p.accent))
+                            .child(glyph(timeout_icon, 13.5)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(13.5))
+                            .text_color(rgb(p.ink))
+                            .child(*name),
+                    );
                 if self.compact {
                     rows = rows.child(
                         col()
                             .gap(px(6.))
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(13.5))
-                                    .text_color(rgb(p.ink))
-                                    .child(*name),
-                            )
+                            .child(timeout_label)
                             .child(fields.justify_between()),
                     );
                 } else {
@@ -1664,14 +1712,7 @@ impl Panel {
                             .justify_between()
                             .flex_wrap()
                             .gap(px(8.))
-                            .child(
-                                div()
-                                    .w(px(96.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_size(px(13.5))
-                                    .text_color(rgb(p.ink))
-                                    .child(*name),
-                            )
+                            .child(timeout_label.w(px(112.)))
                             .child(fields),
                     );
                 }
@@ -1696,11 +1737,12 @@ impl Panel {
                 if j > 0 {
                     rows = rows.child(p.rule());
                 }
-                let (sym, tint) = if j == 0 {
-                    ('\u{e706}', p.amber)
+                let (sym, tint, soft) = if j == 0 {
+                    ('\u{e706}', p.amber, p.amber_soft)
                 } else {
-                    ('\u{e708}', p.night)
+                    ('\u{e708}', p.night, p.night_soft)
                 };
+                let is_now_slot = source_matches_live && active_period == Some(j == 0);
                 let mut modes = p.group();
                 for (i, m) in crate::power::MODES.iter().enumerate() {
                     modes = modes.child(button(
@@ -1724,7 +1766,15 @@ impl Panel {
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_size(px(13.5))
                                         .child(["白天", "夜间"][j]),
-                                ),
+                                )
+                                .when(is_now_slot, |r| {
+                                    r.child(
+                                        p.badge(soft, tint, "当前")
+                                            .px(px(5.5))
+                                            .py(px(0.5))
+                                            .text_size(px(10.5)),
+                                    )
+                                }),
                         )
                         .child(modes),
                 )
@@ -1876,17 +1926,19 @@ impl Panel {
                                     self.btn_disabled("−5%", adjust(false), level == 0, cx)
                                         .h(px(26.))
                                         .px(px(9.))
-                                        .text_size(px(12.5)),
+                                        .text_size(px(12.5))
+                                        .tooltip(|w, cx| Tooltip::new("降低 5% 亮度").build(w, cx)),
                                 )
                                 .child(
                                     div()
-                                        .w(px(40.))
+                                        .w(px(42.))
                                         .when(test_layout::enabled(), |d| {
                                             d.child(test_layout::mark(format!("brightness-{idx}")))
                                         })
                                         .flex()
                                         .justify_center()
                                         .font_family("Segoe UI")
+                                        .font_features(tabular_nums())
                                         .text_size(px(13.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .when(level <= crate::safety::LOW, |d| {
@@ -1898,7 +1950,8 @@ impl Panel {
                                     self.btn_disabled("+5%", adjust(true), level >= 100, cx)
                                         .h(px(26.))
                                         .px(px(9.))
-                                        .text_size(px(12.5)),
+                                        .text_size(px(12.5))
+                                        .tooltip(|w, cx| Tooltip::new("提高 5% 亮度").build(w, cx)),
                                 ),
                         ),
                 );
@@ -2371,8 +2424,20 @@ fn screen_line(
     if let Some(level) = level {
         let pct = level.strip_suffix('%').and_then(|s| s.parse::<u32>().ok());
         let mut bright_item = row().flex_nowrap().gap(px(6.)).child(
-            p.readout("亮度", level)
-                .when(held, |d| d.text_color(rgb(p.amber))),
+            row()
+                .flex_nowrap()
+                .gap(px(6.))
+                .text_size(px(13.))
+                .text_color(rgb(if held { p.amber } else { p.ink }))
+                .child(p.hint("亮度"))
+                .child(
+                    div()
+                        .min_w(px(36.))
+                        .font_family("Segoe UI")
+                        .font_features(tabular_nums())
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(level.to_owned()),
+                ),
         );
         if !compact && let Some(pct) = pct {
             let fill = if held || pct <= crate::safety::LOW {
@@ -2380,10 +2445,10 @@ fn screen_line(
             } else {
                 p.accent
             };
-            bright_item = bright_item.child(div().w(px(32.)).child(p.progress_bar_h(
+            bright_item = bright_item.child(div().w(px(36.)).child(p.progress_bar_h(
                 pct as f32 / 100.,
                 fill,
-                4.,
+                4.5,
             )));
         }
         values = values.child(bright_item);

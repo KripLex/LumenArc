@@ -45,6 +45,8 @@ pub enum Cmd {
     RestorePower(usize),
     RestoreChecked(usize, u64),
     #[serde(skip)]
+    HardwareChange(crate::diagnostics::ScanSource),
+    #[serde(skip)]
     PowerChange(bool, Option<bool>),
     #[serde(skip)]
     UiClosed,
@@ -411,6 +413,7 @@ fn handle(f: &mut File, tx: &Tx) -> Result<()> {
             | Cmd::Peripheral(2.., _)
             | Cmd::RestorePower(3..)
             | Cmd::RestoreChecked(3.., _)
+            | Cmd::HardwareChange(_)
             | Cmd::PowerChange(..)
             | Cmd::Tick
             | Cmd::Recheck

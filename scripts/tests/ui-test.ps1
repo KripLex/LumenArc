@@ -1264,6 +1264,13 @@ try {
    [IO.File]::WriteAllText("$d/mock-position",'[44.5,123.1]')
    foreach ($mode in 'button','poll') {
      Start-TestWindow -Tray
+     # The overview now polls every 500 ms. Keep the isolated host offline
+     # until the draft exists, so polling cannot preempt the button test.
+     $tag=([IO.File]::ReadAllText("$d/pipe-name")).Split('.')[-1]
+     Test-TrayHost
+     if(!$tag.StartsWith('test-') -or $hostProcess.Path -ne $exe){throw 'Isolation check'}
+     $hostProcess.Kill()
+     if(!$hostProcess.WaitForExit(3000)){throw 'Simulated host loss failed'}
      Start-Sleep -Milliseconds 500
      Send-ControlClick nav-位置
      Send-ControlClick 纬度 0.25
@@ -1272,10 +1279,19 @@ try {
      Send-WindowKey 9
      foreach ($digit in '121'.ToCharArray()) { Send-WindowKey ([int]$digit) }
      Save-WindowImage "offline-$mode"
+     $null=Get-TestControl 重新连接
      if ($mode -eq 'button') {
        Send-ControlClick 重新连接
-       Start-Sleep -Milliseconds 500
-     } else { Start-Sleep -Milliseconds 5400 }
+       Start-Sleep -Milliseconds 950
+       $hwnd=[LumenArcWindow]::FindWindow("LumenArc.Host.$tag","LumenArc.Host.$tag")
+       $owner=0
+       $null=[LumenArcWindow]::GetWindowThreadProcessId($hwnd,[ref]$owner)
+       if(!$owner -or (Get-Process -Id $owner).Path -ne $exe){throw 'Reconnect failed'}
+       $hostProcess=Get-Process -Id $owner
+     } else {
+       Start-LumenArcHost
+       Start-Sleep -Milliseconds 5400
+     }
      Save-WindowImage "online-$mode"
      Send-ControlClick '使用 Windows 定位'
      Send-ControlClick 使用手动坐标

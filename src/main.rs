@@ -232,22 +232,24 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
         v if v == WM_APP + 2 => dispatch(Cmd::UiClosed),
         v if Some(&v) == TASK.get() => icon(h, NIM_ADD),
         WM_TIMER if w == 1 => icon(h, NIM_ADD),
-        WM_DISPLAYCHANGE | WM_DEVICECHANGE | WM_POWERBROADCAST => {
-            let source = if m == WM_POWERBROADCAST {
-                power::supply()
+        WM_DISPLAYCHANGE | WM_DEVICECHANGE => {
+            dispatch(Cmd::HardwareChange(if m == WM_DISPLAYCHANGE {
+                diagnostics::ScanSource::DisplayChange
             } else {
-                None
-            };
+                diagnostics::ScanSource::DeviceChange
+            }));
+            return 1;
+        }
+        WM_POWERBROADCAST => {
             // Resume need not be followed by a display topology notification.
-            let discover = m != WM_POWERBROADCAST
-                || matches!(
-                    w as u32,
-                    PBT_APMRESUMEAUTOMATIC
-                        | PBT_APMRESUMESUSPEND
-                        | PBT_APMRESUMECRITICAL
-                        | PBT_APMRESUMESTANDBY
-                );
-            dispatch(Cmd::PowerChange(discover, source));
+            let resume = matches!(
+                w as u32,
+                PBT_APMRESUMEAUTOMATIC
+                    | PBT_APMRESUMESUSPEND
+                    | PBT_APMRESUMECRITICAL
+                    | PBT_APMRESUMESTANDBY
+            );
+            dispatch(Cmd::PowerChange(resume, power::supply()));
             return 1;
         }
         WM_TIMECHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {

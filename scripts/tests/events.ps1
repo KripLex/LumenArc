@@ -1,4 +1,4 @@
-param([switch]$Refresh,[string]$Binary)
+param([switch]$Refresh,[string]$Binary,[switch]$Burst)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite events
 if ($Binary) { $exe=(Resolve-Path -LiteralPath $Binary).Path }
 Add-Type -TypeDefinition @"
@@ -35,6 +35,59 @@ function Wait-DisplayCount($count,$ac){
    Start-Sleep -Milliseconds 75
  }
  throw "Stale supply or device list $($r.power|ConvertTo-Json -Depth 4)"
+}
+function Test-HardwareBurst {
+ $null=Invoke-LumenArcProbe OpenDashboard
+ $null=Wait-DisplayCount 2 $true
+ function Assert-Scan($count,$source,$device,$display) {
+   $rows=@(Get-Content "$d/host.jsonl"|ConvertFrom-Json|Where-Object event -in power_before,power_after)
+   if($rows.Count -ne 2*$count){throw "Expected $count pairs, got $($rows.Count) samples"}
+   foreach($row in $rows[-2,-1]){
+     if($row.request -ne $count -or $row.scan.source -ne $source -or
+        $row.scan.device_changes -ne $device -or $row.scan.display_changes -ne $display){
+       throw "Expected $source with $device device and $display display notifications, got $($row.scan|ConvertTo-Json -Compress)"
+     }
+   }
+   "PASS $count $source device=$device display=$display"
+ }
+ Assert-Scan 1 dashboard 0 0
+ # One mixed burst lasts longer than the quiet period. No early scan.
+ foreach($i in 1..10){
+   Send-DisplayNotification @(537,126,537)
+   Start-Sleep -Milliseconds 100
+ }
+ Assert-Scan 1 dashboard 0 0
+ Start-Sleep -Milliseconds 950
+ Assert-Scan 2 topology 20 10
+ # Explicit requests, resume and supply changes consume pending notifications.
+ Send-DisplayNotification @(537,537)
+ $null=Invoke-LumenArcProbe ScanPower
+ Start-Sleep -Milliseconds 1050
+ Assert-Scan 3 scan_power 2 0
+ Send-DisplayNotification 126
+ [IntPtr]$reply=0
+ if(![LumenArcEvents]::SendMessageTimeout((Get-IsolatedHostWindow),536,18,0,2,1000,[ref]$reply)){throw 'Resume failed'}
+ Start-Sleep -Milliseconds 1050
+ Assert-Scan 4 resume 0 1
+ Send-DisplayNotification 537
+ [IO.File]::WriteAllText("$d/mock-ac",'0')
+ Send-DisplayNotification 536
+ $null=Wait-DisplayCount 2 $false
+ Start-Sleep -Milliseconds 1000
+ Assert-Scan 5 supply_change 1 0
+ # Do not accept a draft while hardware discovery is still pending.
+ $v=Invoke-LumenArcProbe Get
+ Send-DisplayNotification 126
+ $r=Invoke-LumenArcProbe @{SaveScreens=@($v.cfg,$v.power.discovery)}
+ if($r.msg -notmatch '列表已变化'){throw 'Pending change accepted stale draft'}
+ Start-Sleep -Milliseconds 1050
+ Assert-Scan 6 screen_validation 0 1
+ Send-DisplayNotification 537
+ Start-Sleep -Milliseconds 1050
+ Assert-Scan 7 device_change 1 0
+ Send-DisplayNotification 126
+ Start-Sleep -Milliseconds 1050
+ Assert-Scan 8 display_change 0 1
 }
 function Test-LumenArcEvent($message,$wparam) {
  $window=Get-IsolatedHostWindow
@@ -113,6 +166,7 @@ function Test-RefreshSignals {
 Start-LumenArcHost
 try {
  if($Refresh){Test-RefreshSignals; return}
+ if($Burst){Test-HardwareBurst; return}
  $null=Invoke-LumenArcProbe ScanPower
  $v=Wait-DisplayCount 2 $true
  # Resume alone, with unchanged AC and all plans disabled, must invalidate

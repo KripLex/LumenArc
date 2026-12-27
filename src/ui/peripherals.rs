@@ -97,6 +97,7 @@ fn reading_row(p: Palette, i: usize, j: usize, r: Reading, external_power: bool)
             .child(
                 div()
                     .font_family("Segoe UI")
+                    .font_features(tabular_nums())
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(if v <= 20 { tint } else { p.ink }))
@@ -117,7 +118,8 @@ fn reading_row(p: Palette, i: usize, j: usize, r: Reading, external_power: bool)
             time(Some(r.at), true)
         ))
         .text_size(px(12.))
-        .font_family("Segoe UI"),
+        .font_family("Segoe UI")
+        .font_features(tabular_nums()),
     )
 }
 
@@ -440,7 +442,8 @@ impl Panel {
                             cx,
                         )
                         .text_size(px(12.))
-                        .font_family("Segoe UI"),
+                        .font_family("Segoe UI")
+                        .font_features(tabular_nums()),
                     );
                 }
                 card = card.child(
@@ -571,11 +574,12 @@ impl Panel {
                 }
                 plan_box = plan_box.child(p.rule());
                 for j in 0..2 {
-                    let (sym, tint, period) = if j == 0 {
-                        ('\u{e706}', p.amber, "白天回报率（Hz）")
+                    let (sym, tint, soft, period) = if j == 0 {
+                        ('\u{e706}', p.amber, p.amber_soft, "白天回报率（Hz）")
                     } else {
-                        ('\u{e708}', p.night, "夜间回报率（Hz）")
+                        ('\u{e708}', p.night, p.night_soft, "夜间回报率（Hz）")
                     };
+                    let is_now_slot = sc.current == Some(j == 0);
                     let left = row()
                         .gap(px(6.))
                         .child(div().text_color(rgb(tint)).child(glyph(sym, 13.5)))
@@ -585,7 +589,15 @@ impl Panel {
                                 .text_size(px(13.))
                                 .text_color(rgb(p.ink))
                                 .child(period),
-                        );
+                        )
+                        .when(is_now_slot, |r| {
+                            r.child(
+                                p.badge(soft, tint, "当前")
+                                    .px(px(5.5))
+                                    .py(px(0.5))
+                                    .text_size(px(10.5)),
+                            )
+                        });
                     let mut rate_choices = p.group().flex_wrap();
                     for &val in choices {
                         let mut new = rule;
@@ -598,7 +610,8 @@ impl Panel {
                                 cx,
                             )
                             .text_size(px(12.))
-                            .font_family("Segoe UI"),
+                            .font_family("Segoe UI")
+                            .font_features(tabular_nums()),
                         );
                     }
                     let mut right = row().gap(px(8.));
@@ -633,11 +646,20 @@ impl Panel {
                 } else if self.v.state.paused {
                     plan_box = plan_box.child(p.badge(p.amber_soft, p.amber, "自动计划已暂停"));
                 } else if let Some((t, day)) = sc.next {
-                    plan_box = plan_box.child(row().gap(px(8.)).child(p.muted_badge(format!(
-                        "下次切换 {} · {} Hz",
-                        time(Some(t), true),
-                        rule.hz[usize::from(!day)]
-                    ))));
+                    let mut meta =
+                        row()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(p.muted_badge(format!(
+                                "下次切换 {} · {} Hz",
+                                time(Some(t), true),
+                                rule.hz[usize::from(!day)]
+                            )));
+                    if mode == 2 {
+                        meta = meta
+                            .child(p.hint("正数延后，负数提前（±120 分钟）").text_size(px(12.)));
+                    }
+                    plan_box = plan_box.child(meta);
                 } else {
                     plan_box = plan_box.child(p.hint("暂无切换"));
                 }

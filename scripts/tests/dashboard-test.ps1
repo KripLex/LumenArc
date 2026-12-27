@@ -1,4 +1,4 @@
-# Real, isolated settings windows and a real 120-second settling interval.
+# Real, isolated settings windows and real 120/180/300-second settling intervals.
 param([string]$Binary)
 . "$PSScriptRoot/../common/test-host.ps1" -Suite events
 if($Binary){$exe=(Resolve-Path -LiteralPath $Binary).Path}
@@ -51,10 +51,17 @@ try {
  }
  $closed=@(Read-Events ui_closed)[-1]
  "Two closes recorded, waiting for the last one to settle"
- Start-Sleep -Seconds 122
- Assert-Count ui_settled_120s 1
- $late=Read-Events ui_settled_120s
- if($late.request -ne $closed.request -or $late.at_ms-$closed.at_ms -lt 119900){throw 'Invalid settling interval'}
+ foreach($seconds in 120,180,300){
+   $event="ui_settled_${seconds}s"
+   $deadline=$closed.at_ms+$seconds*1000
+   $delay=$deadline-[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+   if($delay -gt 0){Start-Sleep -Milliseconds $delay}
+   for($i=0;$i -lt 30 -and !(Read-Events $event);$i++){Start-Sleep -Milliseconds 200}
+   Assert-Count $event 1
+   $late=Read-Events $event
+   if($late.request -ne $closed.request -or $late.at_ms -lt $deadline-100){throw "Invalid settling interval $event"}
+   "PASS $event after $($late.at_ms-$closed.at_ms) ms"
+ }
  $null=Invoke-LumenArcProbe OpenDashboard
  Start-Sleep -Seconds 1
  Assert-Count power_before 3
@@ -64,8 +71,11 @@ try {
  $fixture|ConvertTo-Json -Depth 12|Set-Content "$d/dashboard.json"
  $report=& "$PSScriptRoot/../report.ps1" -Path "$d/dashboard.json" -Details
  $summary=$report|Where-Object Process -eq host
- if($summary.PowerScanPairs -ne 3 -or $summary.UiSettled120sPairs -ne 1){throw 'Missing report pairs'}
- $report|Where-Object Event -in power_after,ui_settled_120s|Format-Table Event,Request,Delta,ThreadDelta,PrivateWsDeltaBytes,CommitDeltaBytes
+ if($summary.PowerScanPairs -ne 3 -or $summary.UiSettled120sPairs -ne 1 -or $summary.UiSettled180sPairs -ne 1 -or $summary.UiSettled300sPairs -ne 1){throw 'Missing report pairs'}
+ $pairs=@($report|Where-Object Event -eq power_after)
+ if($summary.PowerScanSources -ne 'dashboard=2, scan_power=1'){throw 'Unexpected source summary'}
+ if(($pairs.ScanSource -join ',') -ne 'dashboard,scan_power,dashboard'){throw 'Unexpected scan sources'}
+ $report|Where-Object Event -in power_after,ui_settled_120s,ui_settled_180s,ui_settled_300s|Format-Table Event,Request,ScanSource,Delta,ThreadDelta,PrivateWsDeltaBytes,CommitDeltaBytes
 }finally{
  try{Stop-LumenArcHost}finally{Restore-LumenArcTestDirectory}
 }

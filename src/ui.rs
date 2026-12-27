@@ -2313,9 +2313,10 @@ impl Panel {
             NavBadge::None => item,
         };
         let focus_ring = rgb(if p.high_contrast { p.ink } else { p.accent });
+        let nav_tip = badge_tooltip(badge).map(|tip| format!("{tip} · Ctrl+{}", order_idx + 1));
         item.focus_visible(move |d| d.border_color(focus_ring))
-            .when_some(badge_tooltip(badge), |d, tip| {
-                d.tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+            .when_some(nav_tip, |d, tip| {
+                d.tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             })
             .on_key_down(cx.listener(move |s, e: &KeyDownEvent, w, cx| {
                 match e.keystroke.key.as_str() {
@@ -2470,11 +2471,10 @@ impl Panel {
             match style {
                 ButtonStyle::Toggle | ButtonStyle::Ghost => p.inset_bg(),
                 ButtonStyle::Segment if selected => rgb(p.control).into(),
+                ButtonStyle::Segment => p.segment_hover_bg(),
                 ButtonStyle::Primary => rgb(p.pressed).into(),
                 ButtonStyle::Danger => rgba(p.danger_soft).into(),
-                ButtonStyle::Standard | ButtonStyle::Warning | ButtonStyle::Segment => {
-                    rgb(p.hover).into()
-                }
+                ButtonStyle::Standard | ButtonStyle::Warning => rgb(p.hover).into(),
             }
         };
         let active: Hsla = if blocked {
@@ -2505,6 +2505,16 @@ impl Panel {
                 matches!(a, Action::Cancel)
             }
         });
+        let segment_unselected = style == ButtonStyle::Segment && !selected && !inactive;
+        let elevated_control = !inactive
+            && !p.high_contrast
+            && matches!(
+                style,
+                ButtonStyle::Standard
+                    | ButtonStyle::Primary
+                    | ButtonStyle::Warning
+                    | ButtonStyle::Danger
+            );
         let mut control = div()
             .id(id)
             .when(!disabled, |d| {
@@ -2525,12 +2535,19 @@ impl Panel {
             .border_1()
             .border_color(rgb(p.stroke))
             .bg(rgb(p.control))
+            .when(elevated_control, |d| d.shadow(p.control_shadow()))
             .when(!inactive, |d| d.cursor_pointer())
             .when(blocked, |d| d.opacity(0.6).cursor_default())
             .when(disabled && !disabled_primary && !blocked, |d| {
                 d.opacity(0.5).cursor_default()
             })
-            .hover(move |d| d.bg(hover))
+            .hover(move |d| {
+                if segment_unselected {
+                    d.bg(hover).text_color(rgb(p.ink))
+                } else {
+                    d.bg(hover)
+                }
+            })
             .active(move |d| d.bg(active));
         if test_layout::enabled() {
             let name = match &a {
@@ -3139,9 +3156,10 @@ impl Render for Panel {
                 },
                 pos,
             );
-            let mut date_row = row()
-                .gap(px(8.))
-                .child(p.hint(now.strftime("%Y 年 %-m 月 %-d 日").to_string()));
+            let mut date_row = row().gap(px(8.)).child(
+                p.hint(now.strftime("%Y 年 %-m 月 %-d 日").to_string())
+                    .font_features(tabular_nums()),
+            );
             if let Some(is_day) = sc.current {
                 date_row = date_row.child(if is_day {
                     p.badge(p.amber_soft, p.amber, "白昼时段")
@@ -3149,28 +3167,43 @@ impl Render for Panel {
                     p.badge(p.night_soft, p.night, "夜间时段")
                 });
             }
-            let mut time_row = row().gap(px(10.)).child(
-                div()
-                    .font_family("Segoe UI")
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(32.))
-                    .child(now.strftime("%H:%M").to_string()),
-            );
+            let mut time_row = div()
+                .flex()
+                .items_baseline()
+                .flex_wrap()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .font_family("Segoe UI")
+                        .font_features(tabular_nums())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(32.))
+                        .line_height(px(36.))
+                        .child(now.strftime("%H:%M").to_string()),
+                );
             if sc.current.is_some()
                 && let Some(left) = countdown(sc.next, now.timestamp().as_second())
             {
+                let countdown_view = row()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_color(rgb(p.accent))
+                            .child(glyph('\u{e823}', 12.)),
+                    )
+                    .child(p.hint(left).font_features(tabular_nums()));
                 if self.compact {
-                    time_row = time_row.child(p.hint(left));
+                    time_row = time_row.child(countdown_view);
                 } else {
-                    date_row = date_row.child(p.hint(left));
+                    date_row = date_row.child(countdown_view);
                 }
             }
             if !self.compact
                 && let Some(span) = daylight_duration(&sc)
             {
-                time_row = time_row.child(p.hint(span));
+                time_row = time_row.child(p.soft_pill(span));
             }
-            let clock = col().gap(px(2.)).child(date_row).child(time_row);
+            let clock = col().gap(px(4.)).child(date_row).child(time_row);
             let mut header = row().justify_between().child(clock);
             if pos.is_some() {
                 let next_is_sunrise = sc.next.map(|(_, to_light)| to_light);
@@ -3233,6 +3266,7 @@ impl Render for Panel {
                                     .child(
                                         div()
                                             .font_family("Segoe UI")
+                                            .font_features(tabular_nums())
                                             .text_size(px(18.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(time(sc.today[j], false)),
@@ -3283,6 +3317,10 @@ impl Render for Panel {
                                     .h(px(28.))
                                     .px(px(10.))
                                     .text_size(px(12.5))
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("立即将应用与 Windows 界面均切换为浅色")
+                                            .build(w, cx)
+                                    })
                                     .when(all_light, |b| {
                                         b.bg(rgba(p.amber_soft))
                                             .border_color(rgb(p.amber))
@@ -3295,6 +3333,10 @@ impl Render for Panel {
                                     .h(px(28.))
                                     .px(px(10.))
                                     .text_size(px(12.5))
+                                    .tooltip(|w, cx| {
+                                        Tooltip::new("立即将应用与 Windows 界面均切换为深色")
+                                            .build(w, cx)
+                                    })
                                     .when(all_dark, |b| {
                                         b.bg(rgba(p.night_soft))
                                             .border_color(rgb(p.night))
@@ -3360,20 +3402,42 @@ impl Render for Panel {
                                         self.btn("同应用计划", Action::CopyAppPlan, cx)
                                             .h(px(26.))
                                             .px(px(8.))
-                                            .text_size(px(12.)),
+                                            .text_size(px(12.))
+                                            .tooltip(|w, cx| {
+                                                Tooltip::new("复制上方应用的切换模式与时间配置")
+                                                    .build(w, cx)
+                                            }),
                                     )
                                 }),
                         )
                         .child(modes),
                 );
+                let missing_pos = !invalid && pos.is_none() && plan.mode == 2;
                 let description = if held.is_some() {
                     p.badge(p.amber_soft, p.amber, detail)
                 } else {
-                    p.hint(detail)
-                        .when(invalid, |d| d.text_color(rgb(p.danger)))
-                        .when(!invalid && pos.is_none() && plan.mode == 2, |d| {
-                            d.text_color(rgb(p.amber))
-                        })
+                    let (desc_icon, desc_tint) = if invalid {
+                        ('\u{e783}', p.danger)
+                    } else if missing_pos {
+                        ('\u{e7ba}', p.amber)
+                    } else if plan.mode == 0 {
+                        ('\u{e70f}', p.muted)
+                    } else {
+                        ('\u{e823}', p.accent)
+                    };
+                    row()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_color(rgb(desc_tint))
+                                .child(glyph(desc_icon, 13.)),
+                        )
+                        .child(
+                            p.hint(detail)
+                                .font_features(tabular_nums())
+                                .when(invalid, |d| d.text_color(rgb(p.danger)))
+                                .when(missing_pos, |d| d.text_color(rgb(p.amber))),
+                        )
                 };
                 if plan.mode != 0 {
                     let mut panel_box = p.inset_panel().gap(px(9.));
@@ -3437,6 +3501,12 @@ impl Render for Panel {
                         panel_box = panel_box
                             .child(p.rule())
                             .child(schedule_strip(&sc, &now, invalid, "浅色", "深色", p));
+                    }
+                    if plan.mode == 2 && pos.is_some() && !invalid {
+                        panel_box = panel_box.child(
+                            p.hint("正数延后，负数提前 · 范围 −120 至 120 分钟")
+                                .text_size(px(12.)),
+                        );
                     }
                     if plan.mode == 2 && pos.is_none() {
                         panel_box = panel_box.child(p.rule()).child(
@@ -3527,10 +3597,24 @@ impl Render for Panel {
                     },
                     Some(x),
                 );
+                let lat_label = if x[0] > 0. {
+                    "纬度 · 北纬"
+                } else if x[0] < 0. {
+                    "纬度 · 南纬"
+                } else {
+                    "纬度"
+                };
+                let lon_label = if x[1] > 0. {
+                    "经度 · 东经"
+                } else if x[1] < 0. {
+                    "经度 · 西经"
+                } else {
+                    "经度"
+                };
                 let mut tiles = row()
                     .gap(px(10.))
-                    .child(p.stat_tile("纬度", format!("{}°", x[0])))
-                    .child(p.stat_tile("经度", format!("{}°", x[1])))
+                    .child(p.stat_tile(lat_label, format!("{}°", x[0])))
+                    .child(p.stat_tile(lon_label, format!("{}°", x[1])))
                     .child(p.tinted_stat_tile(
                         '\u{e706}',
                         p.amber,
@@ -3643,6 +3727,7 @@ impl Render for Panel {
                     .child(
                         div()
                             .font_family("Segoe UI")
+                            .font_features(tabular_nums())
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(time(solar.today[0], false)),
@@ -3651,6 +3736,7 @@ impl Render for Panel {
                     .child(
                         div()
                             .font_family("Segoe UI")
+                            .font_features(tabular_nums())
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(time(solar.today[1], false)),
@@ -3814,6 +3900,7 @@ impl Render for Panel {
                 .child(shortcut_item("F5", "刷新读数"))
                 .child(shortcut_item("Alt+1–3", "切换设备页"))
                 .child(shortcut_item("Alt+←/→", "亮度 / 刷新率"))
+                .child(shortcut_item("F1", "快捷键速查"))
                 .child(shortcut_item("Esc", "取消 / 关闭"));
             let mut about_card = p
                 .card()
@@ -4130,6 +4217,19 @@ impl Render for Panel {
                         Page::Peripherals => s.act(Action::UndoAllPeripherals, w, cx),
                         page if page.group().is_some() => s.act(Action::Power(Edit::Undo), w, cx),
                         _ => {}
+                    }
+                } else if s.confirm.is_none() && !input_focused && key == "f1" {
+                    cx.stop_propagation();
+                    if s.page != Page::Settings {
+                        s.act(Action::Page(Page::Settings), w, cx);
+                        s.shortcuts_open = true;
+                        s.scroll.scroll_to_bottom();
+                        cx.notify();
+                    } else {
+                        s.act(Action::ToggleShortcuts, w, cx);
+                        if s.shortcuts_open {
+                            s.scroll.scroll_to_bottom();
+                        }
                     }
                 } else if s.confirm.is_none() && (key == "f5" || (ctrl && key == "r")) {
                     cx.stop_propagation();
