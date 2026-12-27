@@ -51,7 +51,11 @@ src/activity.rs 管理仅限本机的 500 条有界历史。设备线程只向�
 
 主题注册表变化和主题消息触发颜色检查，只有到期或收到相关系统通知时才刷新电源设备。常规设备检测的报告和运行历史都与上次相同时，工作线程无需再次通知后台。显式扫描和恢复始终返回处理结果。后台同时检查设备之外的可见变化，包括高对比度、颜色、托盘和采样状态。版本包含后台进程标识，避免重启后沿用旧窗口的版本。
 
-运行 `pwsh -File ./scripts/tests/events.ps1 -Burst` 检查混合设备通知合并、显式检测和唤醒接手、供电切换及过期保存拦截。运行 `pwsh -File ./scripts/tests/dashboard-test.ps1` 检查短时间重开概览与关窗后的三次资源采样，实际等待约 5 分钟。两者均可通过 `-Binary` 指定测试程序。
+运行 `pwsh -File ./scripts/tests/events.ps1 -Burst` 检查混合设备通知合并、显式检测和唤醒接手、供电切换及过期保存拦截。测试还会模拟屏幕从 120 Hz 变为 60 Hz，验证检测期间拒绝基于旧读数的操作，重新检测后允许调整。Windows CI 已包含此项。
+
+完成 Debug 构建后，运行 `pwsh -File ./scripts/tests/probe-display.ps1 -Python (python -c "import sys; print(sys.executable)")` 检查外设重试。测试会添加一个模拟耳机。只有重扫发现耳机、原鼠标会话重新返回有效读数，且重试期限前仍只有一次写入尝试，检查才通过。
+
+运行 `pwsh -File ./scripts/tests/dashboard-test.ps1` 检查短时间重开概览与关窗后的三次资源采样，实际等待约 5 分钟。此脚本与 `events.ps1` 均可通过 `-Binary` 指定测试程序。
 
 运行 `pwsh -File ./scripts/tests/events.ps1 -Refresh` 检查重复通知、主题和亮度状态隔离、空闲刷新及下一次轮询是否仍能发现变化。运行 `pwsh -File ./scripts/tests/ui-test.ps1 -Power` 检查设备读取晚于首次刷新时页面能否显示新值。
 
