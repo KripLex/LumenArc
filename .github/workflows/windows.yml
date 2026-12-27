@@ -32,6 +32,7 @@ jobs:
       - run: ./scripts/tests/adapter-test.ps1 -Binary ./target/debug/lumenarc.exe -Python (python -c "import sys; print(sys.executable)")
       - run: ./scripts/tests/adapter-v2-test.ps1 -Binary ./target/debug/lumenarc.exe -Python (python -c "import sys; print(sys.executable)")
       - run: ./scripts/tests/adjustment-regression.ps1 -Binary ./target/debug/lumenarc.exe
+      - run: ./scripts/tests/events.ps1 -Burst -Binary ./target/debug/lumenarc.exe
       - run: ./scripts/tests/build-record.ps1
       - run: ./scripts/tests/review-adapters.ps1 -Python (python -c "import sys; print(sys.executable)")
       - run: ./scripts/tests/review-v1.ps1 -Python (python -c "import sys; print(sys.executable)")

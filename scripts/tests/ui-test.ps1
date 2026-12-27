@@ -590,6 +590,14 @@ try {
    Send-ControlClick 屏幕刷新率
    Start-Sleep -Milliseconds 500
    Save-WindowImage refresh
+   Send-ControlClick 日出日落
+   $null=Get-TestControl 设置位置
+   # Include both day/night rows in the no-location screenshot.
+   Test-LumenArcWindow
+   $scale=[LumenArcWindow]::GetDpiForWindow($window)/96.0
+   $null=[LumenArcWindow]::SetWindowPos($window,0,0,0,[int](920*$scale),[int](900*$scale),22)
+   Save-WindowImage refresh-no-location
+   Send-ControlClick 撤销更改
    Close-TestWindow
    [IO.File]::WriteAllText("$d/mock-ac","0")
    $s=Invoke-RefreshAction 'Scan'

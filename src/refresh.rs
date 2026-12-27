@@ -175,6 +175,13 @@ struct Job {
     source: Source,
     hold: Option<(bool, Option<i64>, u32)>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanSchedule {
+    Idle,
+    AfterBurst,
+    At(i64),
+}
+
 pub struct Manager {
     profiles: Profiles,
     pub view: View,
@@ -182,7 +189,7 @@ pub struct Manager {
     pending: Option<Job>,
     rescan: bool,
     read_only: bool,
-    due: i64,
+    scan_schedule: ScanSchedule,
     last: BTreeMap<String, (bool, usize)>,
 }
 fn read() -> Option<Profiles> {
@@ -232,7 +239,7 @@ impl Manager {
             view: View::default(),
             pending: None,
             rescan: false,
-            due: i64::MAX,
+            scan_schedule: ScanSchedule::Idle,
             last: Default::default(),
         };
         if !m.profiles.is_empty() {
@@ -240,11 +247,28 @@ impl Manager {
         }
         m
     }
-    pub fn changed(&mut self) {
-        if !self.profiles.is_empty() || !self.view.monitors.is_empty() || self.view.busy {
-            // Retain applied periods for screens that survive a topology scan.
-            self.due = jiff::Timestamp::now().as_second() + 1;
+    fn tracking_displays(&self) -> bool {
+        !self.profiles.is_empty() || !self.view.monitors.is_empty() || self.view.busy
+    }
+    pub fn topology_changed(&mut self) {
+        if self.tracking_displays() {
+            // Invalidate immediately. Only the read waits for the host's burst timer.
+            self.scan_schedule = ScanSchedule::AfterBurst;
         }
+    }
+    pub fn finish_burst(&mut self) {
+        // An explicit scan started after the last notification already counts.
+        if self.scan_schedule == ScanSchedule::AfterBurst {
+            self.scan();
+        }
+    }
+    pub fn wake(&mut self) {
+        if self.tracking_displays() {
+            self.scan_schedule = ScanSchedule::At(jiff::Timestamp::now().as_second() + 1);
+        }
+    }
+    fn awaiting_scan(&self) -> bool {
+        self.view.busy || self.scan_schedule != ScanSchedule::Idle
     }
     fn scan(&mut self) {
         if self.view.busy {
@@ -252,7 +276,7 @@ impl Manager {
             return;
         }
         self.view.busy = true;
-        self.due = i64::MAX;
+        self.scan_schedule = ScanSchedule::Idle;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let data = if crate::sandbox() {
@@ -390,7 +414,7 @@ impl Manager {
     // Keep the host responsive while checking the baseline. Only one scan
     // can be in flight, and no display mutation is accepted until it returns.
     pub fn begin_save(&mut self, action: &Action) -> bool {
-        if self.read_only || self.view.busy || self.due != i64::MAX {
+        if self.read_only || self.awaiting_scan() {
             return false;
         }
         let needs_scan = match action {
@@ -405,6 +429,9 @@ impl Manager {
     }
 
     pub fn save_matches(&self, action: &Action, event: &Event) -> bool {
+        if self.scan_schedule != ScanSchedule::Idle {
+            return false;
+        }
         let Event::Scanned(Some(screens)) = event else {
             return false;
         };
@@ -486,7 +513,7 @@ impl Manager {
         if self.read_only {
             return "刷新率配置只读";
         }
-        if self.view.busy || self.due != i64::MAX {
+        if self.awaiting_scan() {
             return "正在检测或切换刷新率，请稍候";
         }
         let key = match &a {
@@ -624,10 +651,13 @@ impl Manager {
                 })
             };
         match e {
+            // A notification arrived during this read. Don't enroll a stale
+            // mode or replace the last good reading before the follow-up scan.
+            Event::Scanned(_) if self.scan_schedule != ScanSchedule::Idle => {}
             Event::Scanned(data) => {
                 if data.is_none() {
                     self.view.status = "无法识别当前显示模式，将稍后重试。".into();
-                    self.due = at + 15;
+                    self.scan_schedule = ScanSchedule::At(at + 15);
                 } else if self.view.status.starts_with("无法识别") {
                     self.view.status.clear()
                 }
@@ -741,11 +771,14 @@ impl Manager {
         if paused {
             self.cancel_automatic();
         }
-        if self.due <= at && !self.view.busy {
-            self.scan()
-        }
-        if !self.view.busy {
-            *next = (*next).min(self.due)
+        if let ScanSchedule::At(due) = self.scan_schedule
+            && !self.view.busy
+        {
+            if due <= at {
+                self.scan()
+            } else {
+                *next = (*next).min(due)
+            }
         }
         if self.read_only {
             self.view.storage_error = true;
@@ -799,7 +832,7 @@ impl Manager {
                 return;
             }
         }
-        if paused || self.view.busy || self.due != i64::MAX {
+        if paused || self.awaiting_scan() {
             return;
         }
         for m in &self.view.monitors {
@@ -972,6 +1005,55 @@ mod tests {
         assert!(!profiles.contains_key("second"));
     }
     #[test]
+    fn topology_change_invalidates_in_flight_verification_and_old_actions() {
+        let (tx, _) = std::sync::mpsc::channel();
+        let screen = Monitor {
+            key: "a".into(),
+            mhz: 120000,
+            options: vec![60000, 120000],
+            verified: vec![60000, 120000],
+            ..Default::default()
+        };
+        let save = Action::Save("a".into(), rule(3));
+        let response = Event::Scanned(Some(vec![screen.clone()]));
+        let mut manager = Manager {
+            tx,
+            profiles: Profiles::default(),
+            view: View {
+                monitors: vec![screen],
+                busy: true,
+                ..Default::default()
+            },
+            pending: None,
+            rescan: false,
+            read_only: false,
+            scan_schedule: ScanSchedule::Idle,
+            last: BTreeMap::new(),
+        };
+        assert!(manager.save_matches(&save, &response));
+        manager.topology_changed();
+        assert!(!manager.save_matches(&save, &response));
+        manager.event(response, &mut crate::activity::Journal::default(), 1);
+        assert!(!manager.view.busy);
+        assert!(manager.profiles.is_empty());
+        assert!(!manager.begin_save(&save));
+        for action in [
+            save,
+            Action::Apply("a".into(), 120000, 120000),
+            Action::Apply("a".into(), 120000, 60000),
+            Action::Forget("a".into()),
+            Action::Restore("a".into()),
+        ] {
+            assert_eq!(
+                manager.action(action, &at(12), None),
+                "正在检测或切换刷新率，请稍候"
+            );
+        }
+        assert!(manager.profiles.is_empty());
+        assert!(manager.pending.is_none());
+    }
+
+    #[test]
     fn supply_round_trip_invalidates_only_the_pending_manual_period() {
         let (tx, _) = std::sync::mpsc::channel();
         let mut manager = Manager {
@@ -994,7 +1076,7 @@ mod tests {
             }),
             rescan: false,
             read_only: false,
-            due: i64::MAX,
+            scan_schedule: ScanSchedule::Idle,
             last: BTreeMap::from([("a".into(), (true, 0)), ("b".into(), (true, 0))]),
         };
         manager.observe_supply(true);
@@ -1017,7 +1099,7 @@ mod tests {
             pending: None,
             rescan: false,
             read_only: false,
-            due: i64::MAX,
+            scan_schedule: ScanSchedule::Idle,
             last: BTreeMap::from([("a".into(), (true, 0)), ("b".into(), (false, 1))]),
         };
         let mut journal = crate::activity::Journal::default();

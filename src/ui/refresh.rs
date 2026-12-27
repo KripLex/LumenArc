@@ -1,6 +1,14 @@
 use super::*;
 use crate::refresh::{Action as Rate, Monitor, Rule, hz};
 
+fn active_rate_slot(mode: u8, current: Option<bool>) -> Option<usize> {
+    match mode {
+        3 => Some(0),
+        1 | 2 => current.map(|day| usize::from(!day)),
+        _ => None,
+    }
+}
+
 fn status_tone(text: &str) -> StatusTone {
     if text.contains("失败") || text.contains("无法") || text.contains("异常") {
         StatusTone::Error
@@ -396,8 +404,10 @@ impl Panel {
                 if mode == 1 || mode == 2 {
                     let fixed = mode == 1;
                     let sc = schedule(&now, r.plan, pos);
-                    active_period = sc.current;
                     let time_clash = sc.clash || (fixed && r.plan.times[0] == r.plan.times[1]);
+                    if !time_clash && !offset_error {
+                        active_period = sc.current;
+                    }
                     let k_read = key.clone();
                     let k_write = key.clone();
                     let fallback_rule = m.rule;
@@ -519,6 +529,7 @@ impl Panel {
                             ),
                     );
                 }
+                let active_slot = active_rate_slot(mode, active_period);
                 for s in 0..2 {
                     let (supply_icon, supply_tint, supply_soft, supply_name) = if s == 0 {
                         ('\u{e945}', p.accent, p.accent_soft, "插电")
@@ -562,10 +573,7 @@ impl Panel {
                                 .child(div().text_color(rgb(tint)).child(glyph(sym, 13.)))
                                 .child(p.hint(period));
                         }
-                        let is_active_slot =
-                            is_active_supply && (mode == 3 || active_period == Some(j == 0));
-                        if is_active_slot || (is_active_supply && active_period.is_none() && j == 0)
-                        {
+                        if is_active_supply && active_slot == Some(j) {
                             left = left.child(
                                 p.badge(supply_soft, supply_tint, "当前")
                                     .px(px(6.))
@@ -673,7 +681,18 @@ impl Panel {
 
 #[cfg(test)]
 mod tests {
-    use super::{StatusTone, status_tone};
+    use super::{StatusTone, active_rate_slot, status_tone};
+
+    #[test]
+    fn only_supply_mode_has_a_current_slot_without_a_period() {
+        assert_eq!(active_rate_slot(0, None), None);
+        assert_eq!(active_rate_slot(3, None), Some(0));
+        for mode in [1, 2] {
+            assert_eq!(active_rate_slot(mode, None), None);
+            assert_eq!(active_rate_slot(mode, Some(true)), Some(0));
+            assert_eq!(active_rate_slot(mode, Some(false)), Some(1));
+        }
+    }
 
     #[test]
     fn status_tone_classifies_refresh_messages() {

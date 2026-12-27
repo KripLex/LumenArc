@@ -539,6 +539,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         };
         let cmd = if let Cmd::HardwareChange(source) = cmd {
             HardwareBurst::push(&mut hardware, source, Instant::now());
+            display.topology_changed();
             dashboard_scan = None;
             if let Some(pending) = &mut removal {
                 pending.invalidated = true;
@@ -566,8 +567,8 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
         ) {
             adapters.refresh()
         }
-        if matches!(cmd, Cmd::PowerChange(true, _)) {
-            display.changed()
+        if !due && matches!(cmd, Cmd::PowerChange(true, _)) {
+            display.wake()
         }
         if matches!(cmd, Cmd::PowerChange(..) | Cmd::ClockChanged) {
             dashboard_scan = None;
@@ -1388,6 +1389,7 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
             if (power_action.full_scan() || scan.source == ScanSource::Resume)
                 && let Some(burst) = hardware.take()
             {
+                display.finish_burst();
                 if due {
                     scan = burst.scan;
                 } else {
@@ -1397,7 +1399,6 @@ pub fn run(rx: Receiver<Message>, tx: Tx, hwnd: usize) {
                         ScanSource::Resume | ScanSource::ScanPower | ScanSource::Dashboard
                     ) {
                         adapters.refresh();
-                        display.changed();
                     }
                 }
             }

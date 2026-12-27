@@ -36,6 +36,39 @@ function Wait-DisplayCount($count,$ac){
  }
  throw "Stale supply or device list $($r.power|ConvertTo-Json -Depth 4)"
 }
+function Wait-MockRate([int]$Rate) {
+ foreach($attempt in 1..40) {
+   $r=Invoke-LumenArcProbe Get
+   $m=$r.display.monitors[0]
+   if(!$r.display.busy -and $m.key -eq 'mock-0' -and $m.mhz -eq $Rate){return $m}
+   Start-Sleep -Milliseconds 75
+ }
+ throw "Expected mock-0 at $Rate mHz after discovery"
+}
+function Test-RateBurst {
+ $null=Wait-MockRate 120000
+ $rule=@{plan=@{mode=3;times=@(420,1140);offsets=@(0,0)};rates=@(@(120000,120000),@(120000,120000))}
+ $v=Invoke-LumenArcProbe @{Display=@{Save=@('mock-0',$rule)}}
+ if($v.display.monitors[0].rule.plan.mode -ne 3){throw "Could not enable rate plan: $($v.msg)"}
+ [IO.File]::WriteAllText("$d/mock-0",'60000')
+ # Both the no-op fast path and a real change must reject the old baseline.
+ foreach($target in 120000,144000) {
+   Send-DisplayNotification 126
+   $v=Invoke-LumenArcProbe @{Display=@{Apply=@('mock-0',120000,$target)}}
+   if($v.msg -notmatch '正在检测或切换刷新率'){throw "Stale rate request $target accepted: $($v.msg)"}
+ }
+ $m=Wait-MockRate 60000
+ $profile=(Get-Content "$d/refresh.json" -Raw|ConvertFrom-Json).'mock-0'
+ if($m.fault -or $profile.blocked -or $profile.rule.plan.mode -ne 3){throw 'Stale request blocked or disabled the plan'}
+ # A manual scan can satisfy discovery before the burst timer expires.
+ [IO.File]::WriteAllText("$d/mock-0",'120000')
+ Send-DisplayNotification 537
+ $null=Invoke-LumenArcProbe @{Display='Scan'}
+ $null=Wait-MockRate 120000
+ $v=Invoke-LumenArcProbe @{Display=@{Apply=@('mock-0',120000,120000)}}
+ if($v.msg -ne '已更新刷新率设置'){throw "Fresh rate request rejected: $($v.msg)"}
+ 'PASS stale refresh requests rejected, plan preserved and fresh baseline accepted'
+}
 function Test-HardwareBurst {
  $null=Invoke-LumenArcProbe OpenDashboard
  $null=Wait-DisplayCount 2 $true
@@ -88,6 +121,7 @@ function Test-HardwareBurst {
  Send-DisplayNotification 126
  Start-Sleep -Milliseconds 1050
  Assert-Scan 8 display_change 0 1
+ Test-RateBurst
 }
 function Test-LumenArcEvent($message,$wparam) {
  $window=Get-IsolatedHostWindow

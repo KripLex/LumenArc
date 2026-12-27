@@ -81,20 +81,34 @@ foreach($scenario in 'defer') {
         $null=Invoke-ReviewAction Run
         $null=Wait-ReviewState {param($v,$c) !$c.pending -and $c.status.connected}
         $null=Invoke-ReviewAction AllowWrite
-        $null=Wait-ReviewState {param($v,$c) !$c.pending -and $c.write -and $c.status.connected}
+        $ready=Wait-ReviewState {param($v,$c) !$c.pending -and $c.write -and $c.status.connected}
+        $session=$ready.peripherals[2].readings[0].session
         switch($scenario) {
             'defer' {
                 Enable-ReviewRule 2000
-                $null=Wait-ReviewState {param($v,$c) !$c.pending -and (Test-Path "$demo/attempts.txt")}
+                $null=Wait-ReviewState {param($v,$c) !$c.pending -and $c.error -and (Test-Path "$demo/attempts.txt")}
+                $deadline=(Get-Item "$demo/attempts.txt").LastWriteTimeUtc.AddSeconds(5)
                 $timer=[Diagnostics.Stopwatch]::StartNew()
+                # Only a completed inventory scan can discover this new file adapter.
+                Copy-Item -LiteralPath "$project/docs/adapters/v2-file" -Destination "$d/devices" -Recurse
                 foreach($i in 1..4){
                     Start-Sleep -Milliseconds 360
                     Send-DisplayNotification @(126)
                 }
-                Start-Sleep -Milliseconds 450
+                # Deferral hides status until a successful read. Check the original
+                # session after discovery while its write is still deferred.
+                $null=Wait-ReviewState {param($v,$c)
+                    if([datetime]::UtcNow -ge $deadline){throw 'No completed rescan before the retry deadline'}
+                    if(@(Get-Content "$demo/attempts.txt").Count -ne 1){throw 'R3 retry during rescan'}
+                    $v.adapters.cards.manifest.device.id -contains 'demo.headset' -and
+                        $v.peripherals[2].readings[0].session -eq $session -and
+                        $c.hash -eq $fingerprint -and !$c.pending -and $c.write -and $c.enabled -and
+                        $c.status.connected -and $c.status.polling_rate -eq 1000
+                }
+                $elapsed=$timer.ElapsedMilliseconds
                 $null=Invoke-LumenArcProbe Pause
                 if(@(Get-Content "$demo/attempts.txt").Count -ne 1){throw 'R3 retry on rescan'}
-                "WM_DISPLAYCHANGE commands=$(@(Get-Content "$demo/attempts.txt").Count) elapsed_ms=$($timer.ElapsedMilliseconds) interval=5s"
+                "PASS WM_DISPLAYCHANGE rescan completed, commands=1 elapsed_ms=$elapsed interval=5s"
             }
         }
     } catch {
