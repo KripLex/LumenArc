@@ -2,6 +2,7 @@
 mod brightness;
 mod hardware;
 pub(crate) use brightness::worker as brightness_worker;
+pub(crate) use hardware::wmi_worker;
 pub(crate) use hardware::{screen_id, supply};
 #[cfg(test)]
 mod tests;
@@ -104,7 +105,7 @@ impl Rules {
                 .seconds
                 .iter()
                 .flatten()
-                .all(|v| *v <= 86400 && *v % 60 == 0)
+                .all(|v| *v <= MAX_RULE_SECONDS && *v % 60 == 0)
     }
     pub fn include_connected(&mut self, screens: &[(String, String)]) -> Result<(), &'static str> {
         if self.unified || !self.enabled[0] {
@@ -343,7 +344,16 @@ enum Kind {
     Timeout(usize, bool),
     Mode(bool),
 }
+const MAX_RULE_SECONDS: u32 = 24 * 60 * 60;
+// Conservative write policy for sentinel-like indices, not a Windows
+// definition of "never". Ordinary custom values above our UI limit are valid.
+fn suspect_timeout(seconds: u32) -> bool {
+    seconds >= i32::MAX as u32
+}
 pub fn duration_label(i: usize, n: u32) -> String {
+    if suspect_timeout(n) {
+        return "超时值异常".into();
+    }
     Kind::Timeout(i, false).format(n, 0, u32::MAX)
 }
 impl Kind {
@@ -363,6 +373,9 @@ impl Kind {
     }
 }
 impl Original {
+    fn skip_timeout(&self) -> bool {
+        self.group == 1 && suspect_timeout(self.raw)
+    }
     fn valid(&self, id: &str) -> bool {
         match self.group {
             0 => self.range.is_none_or(|[min, max]| {
@@ -404,6 +417,9 @@ fn snapshot_revision(records: &Originals, g: usize) -> u64 {
     let mut hasher = DefaultHasher::new();
     for (id, v) in records.iter().filter(|(_, v)| v.group == g) {
         (id, &v.label, v.raw, &v.display, v.range).hash(&mut hasher);
+        if v.skip_timeout() {
+            "skip-timeout".hash(&mut hasher);
+        }
     }
     hasher.finish()
 }
@@ -439,7 +455,7 @@ impl Device {
             group: self.group(),
             label: self.label.clone(),
             raw: self.raw,
-            display: self.format(self.raw),
+            display: self.backup_display(self.raw),
             applied: true,
             provisional: false,
             checkpoint: None,
@@ -507,6 +523,13 @@ impl Device {
         }
     }
     fn format(&self, x: u32) -> String {
+        if let Kind::Timeout(i, _) = self.kind {
+            return duration_label(i, x);
+        }
+        self.backup_display(x)
+    }
+    // Backup validation and revision checks depend on the exact legacy text.
+    fn backup_display(&self, x: u32) -> String {
         self.kind.format(x, self.min, self.max)
     }
     fn compatible(&self, old: &Original) -> bool {
@@ -514,7 +537,7 @@ impl Device {
             && old
                 .range
                 .is_none_or(|bounds| bounds == [self.min, self.max])
-            && old.display == self.format(old.raw)
+            && old.display == self.backup_display(old.raw)
     }
     fn target(&self, c: &Rules, ac: bool, day: bool) -> Option<u32> {
         let index = |plug: bool| usize::from(!plug) * 2 + usize::from(!day);
@@ -1028,6 +1051,22 @@ fn persist(originals: &Originals) -> anyhow::Result<()> {
     // manifest first. At either crash boundary all required keys still exist.
     if !previous.is_subset(&keys) {
         anyhow::ensure!(keys.is_subset(&previous));
+        // Archive skipped legacy records before shrinking the guard. If this
+        // fails, the active backup stays intact and the restore can retry.
+        if previous.difference(&keys).any(|id| group_of(id) == 1) {
+            let old = load_file::<Originals>(ORIGINAL_FILE)?
+                .ok_or_else(|| anyhow::anyhow!("缺少原始设置"))?;
+            anyhow::ensure!(valid_originals(&old));
+            for id in previous.difference(&keys) {
+                let item = old.get(id).ok_or_else(|| anyhow::anyhow!("缺少原始记录"))?;
+                if item.skip_timeout() {
+                    crate::background::save(
+                        &format!("power-skipped-{id}-{}.json", item.raw),
+                        &serde_json::to_vec(item)?,
+                    )?;
+                }
+            }
+        }
         crate::background::save(GUARD_FILE, &serde_json::to_vec(&keys)?)?;
     }
     if !keys.is_subset(&previous) {
@@ -1099,7 +1138,12 @@ impl Report {
     fn list_originals(&mut self, originals: &Originals) {
         self.revision = std::array::from_fn(|g| snapshot_revision(originals, g));
         for item in originals.values() {
-            self.originals[item.group].push(format!("{} · {}", item.label, item.display))
+            let display = if item.skip_timeout() {
+                "原值异常，保留当前设置"
+            } else {
+                &item.display
+            };
+            self.originals[item.group].push(format!("{} · {display}", item.label))
         }
     }
     fn check_restores(&mut self) {
@@ -1306,6 +1350,17 @@ impl Engine {
         r: &mut Report,
         current: impl Fn() -> bool,
     ) {
+        for dev in devices
+            .iter()
+            .filter(|d| d.group() == 1 && suspect_timeout(d.raw))
+        {
+            if self.observed.get(&dev.id) != Some(&dev.raw) {
+                crate::background::log(&format!(
+                    "待机 · Windows 读取异常 · {} · 原始秒数 {}",
+                    dev.label, dev.raw
+                ));
+            }
+        }
         let mut originals = match read_originals(&self.history) {
             Ok(records) => records,
             Err(err) => {
@@ -1548,6 +1603,7 @@ impl Engine {
                 || devices.iter().any(|d| &d.id == key)
         });
         let mut verified = Vec::new();
+        let mut skipped = Vec::new();
         let mut dirty_scheme = None;
         for g in 0..3 {
             let enabled = rules.enabled[g];
@@ -1698,6 +1754,11 @@ impl Engine {
                 let mut held = false;
                 let mut observation = None;
                 let mut target = None;
+                if restore && original.is_some_and(Original::skip_timeout) {
+                    skipped.push(key.clone());
+                    r.warn(g, format!("{} · 原值异常，已跳过，保留当前设置", dev.label));
+                    continue;
+                }
                 if restore {
                     if let Some(old) = original.filter(|v| v.group == g) {
                         target = Some(old.raw)
@@ -1833,6 +1894,16 @@ impl Engine {
                             continue;
                         }
                     }
+                }
+                // Do not take ownership if we cannot safely restore the initial
+                // reading. Also reject a suspect target from a stale manual hold.
+                if g == 1
+                    && (target.is_some_and(suspect_timeout)
+                        || (original.is_none() && suspect_timeout(dev.raw)))
+                {
+                    r.warn(g, format!("{} · 超时值异常，请在系统中重新设置", dev.label));
+                    target = None;
+                    observation = None;
                 }
                 // A stale TestLow click may now match the freshly observed
                 // brightness. Observation verifies it without taking ownership.
@@ -2214,7 +2285,7 @@ impl Engine {
                     true
                 });
                 let mut remaining = originals.clone();
-                for key in verified {
+                for key in verified.into_iter().chain(skipped.iter().cloned()) {
                     remaining.remove(&key);
                 }
                 if save(&remaining).is_ok() {
@@ -2224,6 +2295,8 @@ impl Engine {
                 }
                 if originals.values().any(|v| v.group == g) {
                     r.warn(g, "仍有设置未恢复，请检查设备和电源计划后重试")
+                } else if !skipped.is_empty() {
+                    r.status[g].push("异常原值已单独存档，自动调节已停用".into())
                 } else {
                     r.status[g].push("已恢复原始设置，自动调节已停用".into())
                 }

@@ -1282,9 +1282,13 @@ try {
      Start-Sleep -Milliseconds 500
      Send-ControlClick nav-位置
      Send-ControlClick 纬度 0.25
+     # A fast poll before host termination can preload the previous case's
+     # 31,121. Replace both fields even when the offline editor is empty.
+     if ($mode -eq 'poll') { Send-WindowKey 35; 1..2 | ForEach-Object { Send-WindowKey 8 } }
      $latitude = if ($mode -eq 'button') {31} else {32}
      foreach ($digit in "$latitude".ToCharArray()) { Send-WindowKey ([int]$digit) }
      Send-WindowKey 9
+     if ($mode -eq 'poll') { Send-WindowKey 35; 1..3 | ForEach-Object { Send-WindowKey 8 } }
      foreach ($digit in '121'.ToCharArray()) { Send-WindowKey ([int]$digit) }
      Save-WindowImage "offline-$mode"
      $null=Get-TestControl 重新连接
@@ -1305,7 +1309,7 @@ try {
      Send-ControlClick 使用手动坐标
      Start-Sleep -Milliseconds 3250
      $v = Invoke-LumenArcProbe Get
-     if ($v.cfg.manual[0] -ne $latitude -or $v.cfg.manual[1] -ne 121 -or $v.state.geo) {
+     if (!$v.cfg.manual -or $v.cfg.manual[0] -ne $latitude -or $v.cfg.manual[1] -ne 121 -or $v.state.geo) {
         throw "First connection lost draft or stale permission applied ($mode)"
      }
      "PASS B2 $mode reconnect and B1 manual coordinates supersede pending permission"
@@ -1376,10 +1380,10 @@ try {
    $raw=Get-Content $file -Raw
    $report=$raw|ConvertFrom-Json
    if(!$report.'host.jsonl'.Count -or !$report.'ui.jsonl'.Count -or $report.skipped_rows -ne 1 -or $raw -match 'bad-line|manual|cache|latitude|longitude'){throw 'Unsafe diagnostic export'}
-   if($report.version -ne '0.1.6' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
+   if($report.version -ne '0.1.7' -or ($report.'host.previous.jsonl'[0].version -join '.') -ne '0.6.1' -or $report.'ui.previous.jsonl'[0].event -ne 'ui_close' -or $raw -match 'drop-unknown'){throw 'Historical diagnostic export'}
    $summary=& "$PSScriptRoot/../report.ps1" -Path $file -Details
    if(@($summary|Where-Object Process -in 'host','ui').Count -lt 4){throw 'Incomplete offline report'}
-   'PASS mixed 0.6.1, 0.7.0 and 0.1.6 diagnostic export and offline analysis'
+   'PASS mixed 0.6.1, 0.7.0 and 0.1.7 diagnostic export and offline analysis'
    Send-ControlClick sampling
    if((Invoke-LumenArcProbe Get).cfg.sampling){throw 'Pause sampling'}
    Save-WindowImage disabled

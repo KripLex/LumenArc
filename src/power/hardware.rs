@@ -14,10 +14,11 @@ use windows_sys::{
     },
     core::GUID,
 };
-mod wmi;
+mod wmi_worker;
+pub(crate) use wmi_worker::run as wmi_worker;
 pub(super) enum Port {
     Screen(Physical),
-    Internal(wmi::Panel),
+    Internal(wmi_worker::Panel),
     Time(GUID),
     Profile,
     Mock,
@@ -55,8 +56,19 @@ pub(super) fn activate(id: GUID) -> Result<()> {
         ensure!(as_u128(id) == 0 && mock_value("activation-fail", 0) == 0);
         return Ok(());
     }
+    let before = [true, false].map(|ac| timeout(id, 2, ac).ok());
     ensure!(as_u128(scheme()?) == as_u128(id));
     ensure!(unsafe { PowerSetActiveScheme(null_mut(), &id) } == 0);
+    for (ac, old) in [true, false].into_iter().zip(before) {
+        if let (Some(old), Ok(new)) = (old, timeout(id, 2, ac))
+            && old != new
+        {
+            let supply = if ac { "插电" } else { "电池" };
+            crate::background::log(&format!(
+                "待机 · {supply} · 电源方案生效前后休眠值变化 {old} → {new} 秒"
+            ));
+        }
+    }
     Ok(())
 }
 fn timeout_keys(i: usize) -> (GUID, GUID) {
@@ -140,7 +152,14 @@ unsafe extern "system" fn collect(h: HMONITOR, _: HDC, _: *mut RECT, p: isize) -
     i32::from(monitors.len() <= 16)
 }
 fn screens(out: &mut Vec<Device>, r: &mut Report) {
-    let mut panels = wmi::panels().unwrap_or_default();
+    let mut panels = match wmi_worker::panels() {
+        Ok(panels) => panels,
+        Err(_) => {
+            r.incomplete = true;
+            r.warn(0, "内屏亮度进程未完成，本轮跳过屏幕调节");
+            return;
+        }
+    };
     let mut monitors: Vec<HMONITOR> = Vec::new();
     let mut seen_ids = BTreeSet::new();
     unsafe {
@@ -433,6 +452,7 @@ pub(super) fn write_timeout(
     current: &dyn Fn() -> bool,
     read: &dyn Fn(&Device) -> Result<u32>,
 ) -> Result<WriteOutcome> {
+    ensure!(!suspect_timeout(value), "拒绝写入异常超时值");
     ensure!((d.min..=d.max).contains(&value));
     let Kind::Timeout(i, ac) = d.kind else {
         bail!("设备与规则不匹配")
@@ -441,6 +461,12 @@ pub(super) fn write_timeout(
         let delay = mock_value("timeout-delay-ms", 0).min(2000);
         std::thread::sleep(std::time::Duration::from_millis(delay.into()));
     }
+    // Sample the companion index before the final conflict check. Diagnostics
+    // must never supply a write target or prevent a supported sleep change.
+    let hibernate_before = match (&d.port, i) {
+        (Port::Time(id), 1) => timeout(*id, 2, ac).ok(),
+        _ => None,
+    };
     let actual = read(d)?;
     if actual != d.raw {
         return Ok(WriteOutcome::External(actual));
@@ -456,7 +482,17 @@ pub(super) fn write_timeout(
             };
             ensure!(unsafe { write(null_mut(), id, &group, &key, value) } == 0);
             *dirty = Some(*id);
-            Ok(WriteOutcome::Readback(timeout(*id, i, ac)?))
+            let readback = timeout(*id, i, ac)?;
+            if let Some(old) = hibernate_before
+                && let Ok(new) = timeout(*id, 2, ac)
+                && old != new
+            {
+                crate::background::log(&format!(
+                    "待机 · {} {actual} → {readback} 秒 · 写入前后休眠值变化 {old} → {new} 秒",
+                    d.label
+                ));
+            }
+            Ok(WriteOutcome::Readback(readback))
         }
         Port::Mock if crate::sandbox() => {
             std::fs::write(

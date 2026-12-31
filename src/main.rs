@@ -354,6 +354,15 @@ unsafe fn host() {
 fn main() {
     if std::env::args_os()
         .nth(1)
+        .is_some_and(|v| v == "--wmi-worker")
+    {
+        if power::wmi_worker().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
+    if std::env::args_os()
+        .nth(1)
         .is_some_and(|v| v == "--brightness-worker")
     {
         std::process::exit(match power::brightness_worker() {

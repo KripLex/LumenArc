@@ -51,6 +51,7 @@ recovery.pause
 peripheral-backups/
 power-originals.json
 power-guard.json
+power-skipped-*.json
 power-restore-*.pending
 before-import*.toml
 config.backup-*

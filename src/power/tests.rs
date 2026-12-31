@@ -66,6 +66,10 @@ impl TestRig {
 #[ignore = "Explicit, read-only Windows hardware check; no scheduler or writes"]
 fn windows_read_only_probe() {
     assert!(
+        std::env::var_os("LUMENARC_WMI_TEST_EXE").is_some(),
+        "请指定测试用 LumenArc.exe"
+    );
+    assert!(
         !crate::sandbox(),
         "Clear the mock directory for this opt-in check"
     );
@@ -82,7 +86,7 @@ fn windows_read_only_probe() {
         if let hardware::Port::Internal(panel) = &d.port {
             // Prepare the in-memory WMI input object, never call ExecMethod.
             panel
-                .parameters(d.raw)
+                .check_parameters()
                 .expect("WmiSetBrightness parameter types");
         }
     }
@@ -231,6 +235,129 @@ fn solar_wait_unknown_source_pause_and_quantized_brightness() {
     c.paused = false;
     rig.step(&c, &mut d, 12, Some(true), Action::Resume);
     assert!(matches!(d[0].raw, 39 | 79));
+}
+#[test]
+fn suspect_timeouts_are_neither_adopted_nor_restored() {
+    for (plug, raw) in [(false, 2_147_483_647), (true, 2_147_484_547)] {
+        let mut d = timeout_index(1, 2, plug, raw);
+        let mut initial = TestRig::default();
+        let first = initial.step(
+            &config(),
+            std::slice::from_mut(&mut d),
+            9,
+            Some(plug),
+            Action::Update,
+        );
+        assert!(first.faults[1] && initial.originals.is_empty());
+        assert_eq!(d.raw, raw);
+        assert!(
+            hardware::write_timeout(&d, raw, &mut None, &|| true, &|_| panic!(
+                "must reject before I/O"
+            ))
+            .is_err()
+        );
+        let old = d.prepare_backup(None, 900).unwrap();
+        assert_eq!(old.display, format!("{raw} 秒"));
+        assert!(old.valid(&d.id) && d.compatible(&old));
+        assert_eq!(d.format(raw), "超时值异常");
+        let records = Originals::from([(d.id.clone(), old)]);
+        let mut report = Report::default();
+        report.list_originals(&records);
+        assert_eq!(
+            report.originals[1],
+            [format!("{} · 原值异常，保留当前设置", d.label)]
+        );
+        let mut rig = TestRig {
+            originals: records,
+            ..Default::default()
+        };
+        let mut c = config();
+        c.rules.enabled[1] = false;
+        d.raw = 900;
+        let other = timeout_index(1, 1, plug, 172_800);
+        rig.originals
+            .insert(other.id.clone(), other.prepare_backup(None, 60).unwrap());
+        let mut devices = [d, timeout_index(1, 1, plug, 60)];
+        let result = rig.step(&c, &mut devices, 9, Some(plug), Action::Restore(1, None));
+        assert_eq!(devices[0].raw, 900);
+        assert_eq!(devices[1].raw, 172_800);
+        assert!(result.faults[1] && rig.originals.is_empty());
+    }
+    assert_eq!(duration_label(2, 86_400), "1440 分钟");
+    assert_eq!(duration_label(2, 86_401), "86401 秒");
+    assert_eq!(duration_label(2, u32::MAX), "超时值异常");
+    assert_eq!(duration_label(2, 0), "系统自适应");
+    assert_eq!(duration_label(1, 0), "永不");
+    assert_eq!(duration_label(0, 1500), "25 分钟");
+    assert_eq!(duration_label(2, 91), "91 秒");
+}
+#[test]
+#[ignore = "Read-only Windows power scheme comparison with powercfg"]
+fn windows_timeout_indices() {
+    assert!(!crate::sandbox());
+    let mut r = Report::default();
+    let rules = Rules {
+        enabled: [false, true, false],
+        ..Default::default()
+    };
+    let devices = hardware::read(&mut r, &rules, Action::Update);
+    for d in &devices {
+        assert_eq!(hardware::reread(d).unwrap(), d.raw);
+        println!("{} {} {}", d.id, d.label, d.raw);
+    }
+    assert_eq!(devices.len(), 6);
+}
+#[test]
+fn skipped_timeout_archive_is_required_before_backup_removal() {
+    const CHILD: &str = "LUMENARC_ARCHIVE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = std::env::temp_dir().join(format!(
+            "lumenarc-archive-{}",
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .env("LUMENARC_TEST_DIR", &temp)
+            .arg("skipped_timeout_archive_is_required_before_backup_removal")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_dir_all(temp).unwrap();
+        return;
+    }
+    assert!(crate::sandbox());
+    let dev = timeout_index(1, 2, false, 2_147_483_647);
+    let old = dev.prepare_backup(None, 900).unwrap();
+    let records = Originals::from([(dev.id.clone(), old.clone())]);
+    persist(&records).unwrap();
+    let stem = format!("power-skipped-{}-{}", dev.id, dev.raw);
+    let fail = crate::dir().join(format!("mock-fail-save-{stem}"));
+    std::fs::create_dir(&fail).unwrap();
+    assert!(persist(&Originals::new()).is_err());
+    assert_eq!(read_originals(&History::default()).unwrap(), records);
+    std::fs::remove_dir(fail).unwrap();
+    let mut input = config();
+    input.rules.enabled = [false; 3];
+    begin_restore(1, true).unwrap();
+    let mut current = timeout_index(1, 2, false, 900);
+    let mut report = Report::default();
+    Engine::default().run(
+        &input,
+        Action::Restore(1, Some(snapshot_revision(&records, 1))),
+        at(9),
+        std::slice::from_mut(&mut current),
+        &mut report,
+        || true,
+    );
+    assert_eq!(current.raw, 900);
+    assert!(!crate::dir().join(format!("mock-{}", dev.id)).exists());
+    assert!(!crate::dir().join(marker(1)).exists());
+    assert_eq!(
+        load_file::<Original>(&format!("{stem}.json")).unwrap(),
+        Some(old)
+    );
+    assert!(read_originals(&History::default()).unwrap().is_empty());
 }
 #[test]
 fn timeout_and_mode_use_their_own_supply_slots() {

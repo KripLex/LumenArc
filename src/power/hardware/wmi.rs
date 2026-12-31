@@ -17,7 +17,7 @@ impl Drop for Apartment {
         unsafe { CoUninitialize() }
     }
 }
-pub(in crate::power) struct Panel {
+pub(super) struct Panel {
     pub value: u32,
     pub levels: Vec<u32>,
     service: IWbemServices,
@@ -51,7 +51,7 @@ fn query(s: &IWbemServices, query: &str) -> Result<BTreeMap<String, IWbemClassOb
         let key = BSTR::try_from(&field(&item, w!("InstanceName"))?)?
             .to_string()
             .to_ascii_uppercase();
-        out.insert(key, item);
+        ensure!(out.insert(key, item).is_none(), "WMI 返回重复的屏幕实例");
     }
     Ok(out)
 }
@@ -77,7 +77,23 @@ fn levels(v: &VARIANT) -> Result<Vec<u32>> {
     }
 }
 const READ: &str = "SELECT * FROM WmiMonitorBrightness WHERE Active = TRUE";
+fn no_provider(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .is_some_and(|e| {
+            let code = e.code().0;
+            code == WBEM_E_INVALID_CLASS.0 || code == WBEM_E_INVALID_NAMESPACE.0
+        })
+}
+
 pub(super) fn panels() -> Result<BTreeMap<String, Panel>> {
+    match discover() {
+        Err(e) if no_provider(&e) => Ok(BTreeMap::new()),
+        other => other,
+    }
+}
+
+fn discover() -> Result<BTreeMap<String, Panel>> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let guard = Rc::new(Apartment);
@@ -118,6 +134,7 @@ pub(super) fn panels() -> Result<BTreeMap<String, Panel>> {
                 .rsplit_once('_')
                 .map_or(instance.as_str(), |v| v.0)
                 .to_owned();
+            ensure!(!result.contains_key(&key), "无法唯一识别 WMI 内屏");
             result.insert(
                 key,
                 Panel {
@@ -133,8 +150,22 @@ pub(super) fn panels() -> Result<BTreeMap<String, Panel>> {
         Ok(result)
     }
 }
+#[cfg(test)]
+#[test]
+fn only_absent_provider_allows_empty_discovery() {
+    let err = |code| {
+        anyhow::Error::new(windows::core::Error::from_hresult(windows::core::HRESULT(
+            code,
+        )))
+    };
+    assert!(no_provider(&err(WBEM_E_INVALID_CLASS.0)));
+    assert!(no_provider(&err(WBEM_E_INVALID_NAMESPACE.0)));
+    assert!(!no_provider(&err(WBEM_E_ACCESS_DENIED.0)));
+    assert!(!no_provider(&anyhow::anyhow!("WMI 查询超时")));
+}
+
 impl Panel {
-    pub(in crate::power) fn parameters(&self, value: u32) -> Result<IWbemClassObject> {
+    pub(super) fn parameters(&self, value: u32) -> Result<IWbemClassObject> {
         unsafe {
             let mut class = None;
             self.service.GetObject(

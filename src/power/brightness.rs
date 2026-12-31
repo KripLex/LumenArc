@@ -176,6 +176,11 @@ pub(crate) fn worker() -> Result<Option<bool>> {
     ensure!(d.raw == from && trial.range == [d.min, d.max] && trial.steps == d.levels);
     ensure!((d.min..=d.max).contains(&to) && d.display_value(to) <= safety::LOW);
     ensure!(d.levels.is_empty() || d.levels.contains(&to));
+    // The WMI child only accepts advertised levels. Never begin a trial
+    // if it would reject the command to restore the original brightness.
+    if from != to && matches!(d.port, hardware::Port::Internal(_)) {
+        ensure!(d.levels.contains(&from));
+    }
     ensure!(hardware::reread(d)? == from);
     if from == to {
         let confirmed = if crate::sandbox() {
@@ -201,10 +206,35 @@ pub(crate) fn worker() -> Result<Option<bool>> {
             return Ok(Some(true));
         }
     }
+    // A failed child may already have applied the trial. Re-discover once
+    // for rollback only, never retry the trial or rely on a panel index.
+    let rollback_devices;
+    let mut actual = hardware::reread(d);
+    let d = if actual.is_err() && matches!(d.port, hardware::Port::Internal(_)) {
+        let mut recovery = Report::default();
+        rollback_devices = hardware::read(&mut recovery, &Rules::default(), Action::VerifyRemoval);
+        ensure!(!recovery.incomplete);
+        let fresh = rollback_devices
+            .iter()
+            .find(|dev| {
+                dev.id == trial.id
+                    && matches!(dev.port, hardware::Port::Internal(_))
+                    && [dev.min, dev.max] == trial.range
+                    && dev.levels == trial.steps
+            })
+            .context("无法确认试用屏幕")?;
+        actual = hardware::reread(fresh);
+        ensure!(matches!(actual, Ok(v) if v == from || v == to));
+        fresh
+    } else {
+        d
+    };
     // Preserve a later manual adjustment when we can identify one.
-    match hardware::reread(d) {
+    match actual {
         Ok(v) if v == from => {}
-        Ok(v) if applied && v != to => anyhow::bail!("亮度已被外部修改"),
+        Ok(v) if v != to && (applied || matches!(d.port, hardware::Port::Internal(_))) => {
+            anyhow::bail!("亮度已被外部修改")
+        }
         _ => {
             ensure!(hardware::write(d, from)? == from && hardware::reread(d)? == from);
         }
